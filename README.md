@@ -22,6 +22,8 @@ It does not hook game packets or rewrite responses.
 
 FuckKeylogger only finds literal URLs. It does not decode Lua bytecode, decrypt strings, or bypass obfuscation. Startup scans read up to 1 MiB per file unless the file must be hashed for a trusted-script check.
 
+LuaSocket and LuaSec request tables with a `host` are checked as well as URL strings. For direct socket writes, HTTP/1 headers are assembled across writes (up to 16 KiB). A blocked connection stays blocked until it is closed. Earlier fragments may already have been sent before the headers are complete; this is not a firewall and cannot retract them. Partial writes, non-HTTP/1 protocols, unhooked TLS libraries and other network paths can still evade inspection.
+
 URLs built at runtime, custom network stacks, and calls that are not hooked can be missed. A URL alone does not prove that a script is malicious. Legitimate scripts can be flagged, so add them to `trusted_scripts` when needed.
 
 ## Install

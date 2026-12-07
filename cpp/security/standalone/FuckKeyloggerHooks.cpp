@@ -553,6 +553,19 @@ int lua_fkl_http_fn_wrapper(lua_State* L)
       g_lua.getfield(L, idx, "url"); check_str(-1); g_lua.settop(L, saved_top);
       g_lua.getfield(L, idx, "uri"); check_str(-1); g_lua.settop(L, saved_top);
       if (g_lua.rawgeti) { g_lua.rawgeti(L, idx, 1); check_str(-1); g_lua.settop(L, saved_top); }
+      // LuaSocket also accepts a request table with host and path instead of url.
+      get_table_field(L, idx, "host");
+      if (g_lua.type(L, -1) == LUA_TSTRING) {
+        size_t host_len = 0;
+        const char* host = g_lua.tolstring(L, -1, &host_len);
+        if (host && host_len > 0 && host_len <= 2048) {
+          std::string endpoint = "http://";
+          endpoint.append(host, host_len);
+          endpoint.push_back('/');
+          if (inspect_and_handle_urls(L, endpoint, "lua_http")) should_block = true;
+        }
+      }
+      g_lua.settop(L, saved_top);
     }
   }
 
@@ -582,6 +595,7 @@ bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, st
 {
   if (!buf || len == 0 || !fuckkeylogger::core::is_enabled()) return false;
   try {
+    if (fuckkeylogger::core::is_enabled() && fuckkeylogger::hooks::detail::is_connection_blocked(conn_key)) return true;
     auto capture = fuckkeylogger::hooks::detail::capture_http_request(conn_key, buf, len);
     if (!capture) return false;
     auto urls = fuckkeylogger::core::analyze_http_payload(
@@ -598,6 +612,7 @@ bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, st
       blocked = blocked || block;
     }
     if (!context.empty()) fuckkeylogger::core::request_script_unload(context);
+    if (blocked) fuckkeylogger::hooks::detail::block_connection(conn_key);
     return blocked;
   } catch (...) {
     fuckkeylogger::core::log_warn("Could not inspect the outgoing HTTP request. It will be allowed.");
