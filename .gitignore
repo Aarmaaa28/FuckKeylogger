@@ -1,0 +1,22 @@
+# build output
+/build*/
+/cmake-build*/
+/CMakeFiles/
+/CMakeCache.txt
+/Makefile
+/cmake_install.cmake
+/compile_commands.json
+
+# local tools and caches
+/.cache/
+/.idea/
+/.vscode/
+*.iml
+.DS_Store
+
+# compiled files
+*.o
+*.obj
+*.a
+*.so
+*.exe
