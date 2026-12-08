@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -52,6 +53,8 @@ inline std::string to_lower_ascii(std::string_view text)
   return result;
 }
 
+std::string path_to_utf8(const std::filesystem::path& path);
+std::filesystem::path utf8_to_path(std::string_view utf8);
 std::string normalize_script_path(std::string_view path);
 std::string_view url_host(std::string_view url) noexcept;
 bool is_host_trusted(std::string_view host);

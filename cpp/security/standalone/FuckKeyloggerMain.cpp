@@ -1,5 +1,96 @@
 #include "FuckKeylogger.h"
 
+#ifdef _WIN32
+
+#include "FuckKeyloggerInternal.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <exception>
+#include <filesystem>
+#include <mutex>
+#include <string>
+
+#define FKL_EXPORT __declspec(dllexport)
+
+namespace {
+
+std::mutex g_lifecycle_mutex;
+bool g_started = false;
+HMODULE g_self_module = nullptr;
+
+std::string module_dir_utf8(HMODULE mod)
+{
+  wchar_t buffer[MAX_PATH * 4] {};
+  const DWORD len = GetModuleFileNameW(mod, buffer, static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0])));
+  if (len == 0 || len >= sizeof(buffer) / sizeof(buffer[0])) return {};
+  const std::filesystem::path dir = std::filesystem::path(std::wstring_view(buffer, len)).parent_path();
+  return fuckkeylogger::detail::path_to_utf8(dir);
+}
+
+void start_once()
+{
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (g_started) return;
+
+  try {
+    const std::string exe_dir = module_dir_utf8(nullptr);
+    const std::string asi_dir = g_self_module ? module_dir_utf8(g_self_module) : std::string {};
+    fuckkeylogger::core::set_aml_paths(asi_dir, exe_dir, {});
+    fuckkeylogger::hooks::start_watcher();
+    g_started = true;
+  } catch (const std::exception& error) {
+    fuckkeylogger::core::log_error("FuckKeylogger could not start: %s", error.what());
+  } catch (...) {
+    fuckkeylogger::core::log_error("FuckKeylogger could not start after an unexpected error.");
+  }
+}
+
+void stop_once()
+{
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (!g_started) return;
+  try {
+    fuckkeylogger::hooks::stop_watcher();
+  } catch (const std::exception& error) {
+    fuckkeylogger::core::log_error("FuckKeylogger could not stop cleanly: %s", error.what());
+  } catch (...) {
+    fuckkeylogger::core::log_error("FuckKeylogger could not stop cleanly after an unexpected error.");
+  }
+  g_started = false;
+}
+
+}  // namespace
+
+extern "C" {
+
+FKL_EXPORT void InitializeASI()
+{
+  start_once();
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
+{
+  if (reason == DLL_PROCESS_ATTACH) {
+    g_self_module = module;
+    DisableThreadLibraryCalls(module);
+    start_once();
+  } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+    stop_once();
+  }
+  return TRUE;
+}
+
+}
+
+#else
+
 #include "aml_stuff.h"
 
 #include <atomic>
@@ -97,3 +188,5 @@ FKL_EXPORT void OnModUnload() { stop_once(); }
 FKL_EXPORT jint JNI_OnLoad(JavaVM*, void*) { start_once(); return JNI_VERSION_1_6; }
 
 }
+
+#endif

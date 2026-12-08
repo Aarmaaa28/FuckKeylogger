@@ -3,7 +3,11 @@
 
 #include <cstring>
 
+#ifdef _WIN32
+#define FKL_EXPORT __declspec(dllexport)
+#else
 #define FKL_EXPORT __attribute__((visibility("default")))
+#endif
 
 namespace {
 

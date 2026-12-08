@@ -24,28 +24,25 @@ namespace library_map {
   void snapshot();
 }
 
-template <typename... T>
-class hook;
-
-template <typename R, typename... Args>
-class hook<R(Args...)> {
+template <typename FnPtr>
+class fn_hook {
  public:
   using result = monethook::detail::hook_result;
-  using func_ptr = R (*)(Args...);
+  using func_ptr = FnPtr;
 
-  hook() noexcept
+  fn_hook() noexcept
       : address_(0)
       , replace_(nullptr)
       , trampoline_(nullptr)
   {
   }
-  hook(std::uintptr_t address, func_ptr replace) noexcept
+  fn_hook(std::uintptr_t address, func_ptr replace) noexcept
       : address_(address)
       , replace_(replace)
       , trampoline_(nullptr)
   {
   }
-  hook(hook&& from) noexcept
+  fn_hook(fn_hook&& from) noexcept
       : hooked_(from.hooked_)
       , address_(from.address_)
       , replace_(from.replace_)
@@ -57,7 +54,7 @@ class hook<R(Args...)> {
     from.trampoline_ = nullptr;
   }
 
-  hook& operator=(hook&& from) noexcept
+  fn_hook& operator=(fn_hook&& from) noexcept
   {
     if (this == &from) return *this;
     if (hooked_) {
@@ -77,8 +74,8 @@ class hook<R(Args...)> {
     return *this;
   }
 
-  hook(const hook&) = delete;
-  hook& operator=(const hook&) = delete;
+  fn_hook(const fn_hook&) = delete;
+  fn_hook& operator=(const fn_hook&) = delete;
 
   result apply()
   {
@@ -111,7 +108,8 @@ class hook<R(Args...)> {
   [[nodiscard]] bool applied() const noexcept { return hooked_; }
   [[nodiscard]] std::uintptr_t address() const noexcept { return address_; }
 
-  R operator()(Args... args)
+  template <typename... Args>
+  auto operator()(Args&&... args) const
   {
     if (!hooked_ || trampoline_ == nullptr) std::terminate();
     return trampoline_(std::forward<Args>(args)...);
@@ -122,6 +120,15 @@ class hook<R(Args...)> {
   std::uintptr_t address_;
   func_ptr replace_;
   func_ptr trampoline_;
+};
+
+template <typename... T>
+class hook;
+
+template <typename R, typename... Args>
+class hook<R(Args...)> : public fn_hook<R (*)(Args...)> {
+ public:
+  using fn_hook<R (*)(Args...)>::fn_hook;
 };
 
 }

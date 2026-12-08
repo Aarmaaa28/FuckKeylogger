@@ -1,5 +1,15 @@
 #include "monethook.h"
-#ifdef __arm__
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#include "MinHook.h"
+#elif defined(__arm__)
 #include "backend32/inlineHook.h"
 #elif defined(__aarch64__)
 #include "backend64/And64InlineHook.hpp"
@@ -9,9 +19,51 @@
 #include <string_view>
 #include <utility>
 
+#ifdef _WIN32
+namespace {
+
+std::mutex g_minhook_mutex;
+bool g_minhook_initialized = false;
+
+bool ensure_minhook_initialized()
+{
+  if (g_minhook_initialized) return true;
+  const MH_STATUS status = MH_Initialize();
+  if (status == MH_OK || status == MH_ERROR_ALREADY_INITIALIZED) {
+    g_minhook_initialized = true;
+    return true;
+  }
+  return false;
+}
+
+std::string wide_to_utf8(const wchar_t* text)
+{
+  if (!text || !*text) return {};
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+  if (needed <= 1) return {};
+  std::string out(static_cast<std::size_t>(needed - 1), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr, nullptr) <= 0) return {};
+  return out;
+}
+
+}
+#endif
+
 monethook::detail::hook_result monethook::detail::hook(void* symbol, void* replace, void** trampoline)
 {
-#ifdef __arm__
+#ifdef _WIN32
+  std::lock_guard<std::mutex> lock(g_minhook_mutex);
+  if (!ensure_minhook_initialized()) return hook_result::backend_error;
+  const MH_STATUS created = MH_CreateHook(symbol, replace, trampoline);
+  if (created == MH_ERROR_ALREADY_CREATED) return hook_result::already_hooked;
+  if (created != MH_OK) return hook_result::backend_error;
+  if (MH_EnableHook(symbol) != MH_OK) {
+    MH_RemoveHook(symbol);
+    if (trampoline) *trampoline = nullptr;
+    return hook_result::backend_error;
+  }
+  return hook_result::success;
+#elif defined(__arm__)
   ele7en_status status = registerInlineHook(reinterpret_cast<std::uint32_t>(symbol), reinterpret_cast<std::uint32_t>(replace), reinterpret_cast<std::uint32_t**>(trampoline));
   if (status != ELE7EN_OK) {
     if (status == ELE7EN_ERROR_ALREADY_REGISTERED || status == ELE7EN_ERROR_ALREADY_HOOKED) {
@@ -49,7 +101,16 @@ monethook::detail::hook_result monethook::detail::hook(void* symbol, void* repla
 
 monethook::detail::hook_result monethook::detail::unhook(void* symbol)
 {
-#ifdef __arm__
+#ifdef _WIN32
+  std::lock_guard<std::mutex> lock(g_minhook_mutex);
+  if (!g_minhook_initialized) return hook_result::not_hooked;
+  const MH_STATUS disabled = MH_DisableHook(symbol);
+  if (disabled == MH_ERROR_NOT_CREATED) return hook_result::not_hooked;
+  if (disabled != MH_OK && disabled != MH_ERROR_DISABLED) return hook_result::backend_error;
+  const MH_STATUS removed = MH_RemoveHook(symbol);
+  if (removed != MH_OK && removed != MH_ERROR_NOT_CREATED) return hook_result::backend_error;
+  return hook_result::success;
+#elif defined(__arm__)
   ele7en_status status = inlineUnHook(reinterpret_cast<std::uint32_t>(symbol));
   if (status != ELE7EN_OK) {
     if (status == ELE7EN_ERROR_NOT_HOOKED) {
@@ -92,6 +153,20 @@ std::unordered_set<std::string> monethook::library_map::snapshot_copy()
 void monethook::library_map::snapshot()
 {
   std::unordered_set<std::string> paths;
+#ifdef _WIN32
+  const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+  if (snap != INVALID_HANDLE_VALUE) {
+    MODULEENTRY32W entry {};
+    entry.dwSize = sizeof(entry);
+    if (Module32FirstW(snap, &entry)) {
+      do {
+        std::string utf8 = wide_to_utf8(entry.szExePath);
+        if (!utf8.empty()) paths.emplace(std::move(utf8));
+      } while (Module32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+  }
+#else
   std::ifstream input("/proc/self/maps");
   std::string line;
   while (std::getline(input, line)) {
@@ -134,6 +209,7 @@ void monethook::library_map::snapshot()
       paths.emplace(std::move(path));
     }
   }
+#endif
   std::lock_guard<std::mutex> lock(g_library_map_mutex);
   g_library_paths = std::move(paths);
 }

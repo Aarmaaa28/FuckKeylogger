@@ -85,14 +85,26 @@ function main()
   while not rawget(_G, 'fuck_keylogger') do wait(250) end
   api = rawget(_G, 'fuck_keylogger')
   if ui then refresh() end
-  while not isSampAvailable() do wait(0) end
+  if type(isSampAvailable) == 'function' then
+    while not isSampAvailable() do wait(100) end
+  end
 
-  if imgui then
+  if imgui and type(sampRegisterChatCommand) == 'function' then
     sampRegisterChatCommand('fkl', function()
       refresh()
       ui.open[0] = not ui.open[0]
     end)
     pcall(sampAddChatMessage, chat_prefix .. 'Type /fkl to open or close the settings window.', 0x2ECC71)
+  elseif imgui then
+    -- Fallback when SAMPFUNCS chat command registration is unavailable on PC MoonLoader.
+    if type(addEventHandler) == 'function' then
+      addEventHandler('onWindowMessage', function(msg, wparam)
+        if msg == 0x0100 and wparam == 0x79 then -- WM_KEYDOWN + VK_F10
+          refresh()
+          ui.open[0] = not ui.open[0]
+        end
+      end)
+    end
   else
     pcall(sampAddChatMessage, chat_prefix .. 'The settings window is unavailable. Current settings are still applied.', 0xF1C40F)
   end

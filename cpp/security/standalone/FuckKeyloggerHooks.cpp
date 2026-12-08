@@ -14,19 +14,31 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <dlfcn.h>
 #include <deque>
 #include <exception>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include "FuckKeyloggerWinNet.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -362,30 +374,52 @@ std::string lua_state_label(lua_State* L)
   return it != g_state_labels.end() ? it->second : std::string("lua_state");
 }
 
+int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
+
+std::string read_script_path_field(lua_State* L, int script_index)
+{
+  get_indexed_field(L, script_index, "path");
+  if (g_lua.type(L, -1) != LUA_TSTRING) return {};
+  size_t path_len = 0;
+  const char* path_data = g_lua.tolstring(L, -1, &path_len);
+  return path_data ? std::string(path_data, path_len) : std::string {};
+}
+
 std::string monetloader_script_path(lua_State* L)
 {
   if (!L || !g_lua.gettop || !g_lua.settop || !g_lua.getfield || !g_lua.type || !g_lua.tolstring) return {};
   const int saved_top = g_lua.gettop(L);
-  if (g_lua.checkstack && !g_lua.checkstack(L, 3)) return {};
+  if (g_lua.checkstack && !g_lua.checkstack(L, 4)) return {};
 
   get_indexed_field(L, LUA_GLOBALSINDEX, "script");
   const int script_type = g_lua.type(L, -1);
-  if (script_type != LUA_TTABLE && script_type != LUA_TUSERDATA) {
-    g_lua.settop(L, saved_top);
-    return {};
+  if (script_type == LUA_TTABLE || script_type == LUA_TUSERDATA) {
+    get_indexed_field(L, -1, "this");
+    const int info_type = g_lua.type(L, -1);
+    if (info_type == LUA_TTABLE || info_type == LUA_TUSERDATA) {
+      std::string path = read_script_path_field(L, -1);
+      if (!path.empty()) {
+        g_lua.settop(L, saved_top);
+        return path;
+      }
+    }
   }
-  get_indexed_field(L, -1, "this");
-  const int info_type = g_lua.type(L, -1);
-  if (info_type != LUA_TTABLE && info_type != LUA_TUSERDATA) {
-    g_lua.settop(L, saved_top);
-    return {};
-  }
-  get_indexed_field(L, -1, "path");
-  size_t path_len = 0;
-  const char* path_data = g_lua.tolstring(L, -1, &path_len);
-  std::string path = path_data ? std::string(path_data, path_len) : std::string {};
   g_lua.settop(L, saved_top);
-  return path;
+
+  get_indexed_field(L, LUA_GLOBALSINDEX, "thisScript");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+    const bool previous = g_in_lua_guard;
+    g_in_lua_guard = true;
+    const int status = call_orig_pcall(L, 0, 1, 0);
+    g_in_lua_guard = previous;
+    if (status == LUA_OK && (g_lua.type(L, -1) == LUA_TTABLE || g_lua.type(L, -1) == LUA_TUSERDATA)) {
+      std::string path = read_script_path_field(L, -1);
+      g_lua.settop(L, saved_top);
+      return path;
+    }
+  }
+  g_lua.settop(L, saved_top);
+  return {};
 }
 
 bool is_companion_path(std::string_view path)
@@ -451,7 +485,7 @@ std::string lua_context_label(lua_State* L)
     std::lock_guard<std::mutex> lock(g_states_mutex);
     const auto found = g_state_labels.find(L);
     if (found != g_state_labels.end() && !found->second.empty() && found->second.front() != '<'
-        && found->second.find('/') != std::string::npos) {
+        && (found->second.find('/') != std::string::npos || found->second.find('\\') != std::string::npos)) {
       return found->second;
     }
   }
@@ -469,8 +503,6 @@ std::string pending_lua_call_context(lua_State* L, int nargs, const char* fallba
   return source.empty() ? std::string(fallback) : source;
 }
 
-int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
-
 void flush_samp_chat_messages(lua_State* L)
 {
   if (!L || !g_lua.gettop || !g_lua.settop || !g_lua.getfield || !g_lua.type
@@ -483,7 +515,7 @@ void flush_samp_chat_messages(lua_State* L)
   if (g_lua.checkstack && !g_lua.checkstack(L, 4)) return;
 
   get_table_field(L, LUA_GLOBALSINDEX, "sampAddChatMessage");
-  if (g_lua.type(L, -1) != LUA_TFUNCTION) return;
+  const bool has_lua_chat = g_lua.type(L, -1) == LUA_TFUNCTION;
   const int function_index = g_lua.gettop(L);
   while (true) {
     queued_samp_chat_message message;
@@ -494,20 +526,27 @@ void flush_samp_chat_messages(lua_State* L)
       g_samp_chat_queue.pop_front();
     }
 
-    g_lua.pushvalue(L, function_index);
-    g_lua.pushlstring(L, message.text.data(), message.text.size());
-    g_lua.pushinteger(L, static_cast<lua_Integer>(message.color));
-    int status = LUA_ERRRUN;
-    {
-      struct lua_guard_state_restore {
-        bool previous;
-        lua_guard_state_restore() : previous(g_in_lua_guard) { g_in_lua_guard = true; }
-        ~lua_guard_state_restore() { g_in_lua_guard = previous; }
-      } guard_state;
-      status = call_orig_pcall(L, 2, 0, 0);
+    bool sent = false;
+    if (has_lua_chat) {
+      g_lua.pushvalue(L, function_index);
+      g_lua.pushlstring(L, message.text.data(), message.text.size());
+      g_lua.pushinteger(L, static_cast<lua_Integer>(message.color));
+      int status = LUA_ERRRUN;
+      {
+        struct lua_guard_state_restore {
+          bool previous;
+          lua_guard_state_restore() : previous(g_in_lua_guard) { g_in_lua_guard = true; }
+          ~lua_guard_state_restore() { g_in_lua_guard = previous; }
+        } guard_state;
+        status = call_orig_pcall(L, 2, 0, 0);
+      }
+      g_lua.settop(L, function_index);
+      sent = status == LUA_OK;
     }
-    g_lua.settop(L, function_index);
-    if (status != LUA_OK) {
+#ifdef _WIN32
+    if (!sent) sent = fuckkeylogger::hooks::win::try_send_samp_chat_message(message.text, message.color);
+#endif
+    if (!sent) {
       std::lock_guard<std::mutex> lock(g_samp_chat_queue_mutex);
       if (g_samp_chat_queue.size() >= 64) g_samp_chat_queue.pop_back();
       g_samp_chat_queue.push_front(std::move(message));
@@ -798,6 +837,14 @@ bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, st
     return false;
   }
 }
+
+#ifdef _WIN32
+bool inspect_win_http_buffer(std::uintptr_t conn_key, const void* buf, std::size_t len,
+    bool is_tls, std::string_view layer, std::string_view context)
+{
+  return inspect_connection_http_buffer(conn_key, buf, len, { is_tls, layer, context });
+}
+#endif
 
 std::uintptr_t lua_object_key(lua_State* L, int idx)
 {
@@ -1276,8 +1323,10 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
     std::lock_guard<std::mutex> lock(g_states_mutex);
     auto [it, inserted] = g_state_labels.try_emplace(L, state_label);
     if (!inserted && (it->second.empty() || it->second == "lua_state"
-        || it->second.front() == '<' || it->second.find('/') == std::string::npos)
-        && !state_label.empty() && state_label.find('/') != std::string::npos) {
+        || it->second.front() == '<'
+        || (it->second.find('/') == std::string::npos && it->second.find('\\') == std::string::npos))
+        && !state_label.empty()
+        && (state_label.find('/') != std::string::npos || state_label.find('\\') != std::string::npos)) {
       it->second = state_label;
     }
     install_api = g_lua_api_states.insert(L).second;
@@ -1522,7 +1571,15 @@ std::mutex g_native_unload_mutex;
 std::deque<pending_native_unload> g_pending_native_unloads;
 std::unordered_set<std::string> g_pending_native_unload_paths;
 std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_recently_unloaded_paths;
-std::atomic<pid_t> g_companion_thread_id { 0 };
+#ifdef _WIN32
+using fkl_thread_id = unsigned long;
+inline fkl_thread_id current_thread_id() noexcept { return GetCurrentThreadId(); }
+#else
+using fkl_thread_id = pid_t;
+inline fkl_thread_id current_thread_id() noexcept { return gettid(); }
+#endif
+
+std::atomic<fkl_thread_id> g_companion_thread_id { 0 };
 thread_local unsigned g_lua_execution_depth = 0;
 thread_local bool g_in_native_unload = false;
 
@@ -1547,12 +1604,12 @@ class native_unload_guard {
   bool previous_;
 };
 
-// MonetLoader script operations belong to the companion state and its owning thread.
+// MonetLoader/MoonLoader script operations belong to the companion state and its owning thread.
 bool can_process_native_unloads(lua_State* L)
 {
   if (!L || g_in_native_unload || g_in_lua_guard || g_lua_execution_depth != 0) return false;
-  const pid_t thread_id = gettid();
-  pid_t expected = g_companion_thread_id.load(std::memory_order_acquire);
+  const fkl_thread_id thread_id = current_thread_id();
+  fkl_thread_id expected = g_companion_thread_id.load(std::memory_order_acquire);
   if (expected != 0 && expected != thread_id) return false;
   const std::string path = monetloader_script_path(L);
   if (!is_companion_path(path)) return false;
@@ -1609,6 +1666,26 @@ struct native_unload_outcome {
   std::string error;
 };
 
+bool script_paths_equal(std::string_view left, std::string_view right) noexcept
+{
+#ifdef _WIN32
+  return fuckkeylogger::detail::ascii_case_insensitive_equal(left, right);
+#else
+  return left == right;
+#endif
+}
+
+bool is_absolute_normalized_path(std::string_view path) noexcept
+{
+  if (path.empty()) return false;
+  if (path.front() == '/') return true;
+#ifdef _WIN32
+  return path.size() >= 3 && path[1] == ':' && path[2] == '/';
+#else
+  return false;
+#endif
+}
+
 native_unload_outcome try_native_unload(lua_State* L, std::string_view requested_path)
 {
   native_unload_outcome outcome;
@@ -1650,7 +1727,7 @@ native_unload_outcome try_native_unload(lua_State* L, std::string_view requested
   }
 
   const int list_index = g_lua.gettop(L);
-  const bool requested_absolute = !requested_path.empty() && requested_path.front() == '/';
+  const bool requested_absolute = is_absolute_normalized_path(requested_path);
   const std::string requested_suffix = "/" + std::string(requested_path);
   int exact_slot = 0;
   int fallback_slot = 0;
@@ -1670,12 +1747,14 @@ native_unload_outcome try_native_unload(lua_State* L, std::string_view requested
       read_script_info_string(L, info_index, "name", loaded_name);
       if (!loaded_path.empty() && !is_companion_path(loaded_path)) {
         const std::string normalized = fuckkeylogger::detail::normalize_script_path(loaded_path);
-        if (normalized == requested_path) {
+        if (script_paths_equal(normalized, requested_path)) {
           exact_slot = slot;
           outcome.target_path = std::move(normalized);
           outcome.target_name = loaded_name.empty() ? outcome.target_path : std::move(loaded_name);
         } else if (!requested_absolute && !requested_path.empty() && normalized.size() > requested_suffix.size()
-            && normalized.compare(normalized.size() - requested_suffix.size(), requested_suffix.size(), requested_suffix) == 0) {
+            && script_paths_equal(
+                std::string_view(normalized).substr(normalized.size() - requested_suffix.size()),
+                requested_suffix)) {
           if (fallback_count == 0) {
             fallback_slot = slot;
             outcome.target_path = std::move(normalized);
@@ -1722,7 +1801,8 @@ void erase_pending_native_unload_locked(std::size_t index)
 
 std::string requested_unload_name(std::string_view path)
 {
-  std::string name = std::filesystem::path(path).filename().string();
+  std::string name = fuckkeylogger::detail::path_to_utf8(
+      fuckkeylogger::detail::utf8_to_path(path).filename());
   return name.empty() ? std::string(path) : name;
 }
 
@@ -1898,6 +1978,64 @@ void h_lua_close(lua_State* L)
   o_lua_close(L);
 }
 
+struct loaded_module_handle {
+#ifdef _WIN32
+  HMODULE handle = nullptr;
+#else
+  void* handle = nullptr;
+#endif
+
+  explicit operator bool() const noexcept { return handle != nullptr; }
+};
+
+loaded_module_handle open_loaded_module(const std::string& path)
+{
+#ifdef _WIN32
+  return { GetModuleHandleW(fuckkeylogger::detail::utf8_to_path(path).c_str()) };
+#else
+  return { dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD) };
+#endif
+}
+
+void close_loaded_module(loaded_module_handle mod)
+{
+#ifdef _WIN32
+  (void)mod;
+#else
+  if (mod.handle) dlclose(mod.handle);
+#endif
+}
+
+void* resolve_module_symbol(loaded_module_handle mod, const char* name)
+{
+  if (!mod.handle || !name) return nullptr;
+#ifdef _WIN32
+  return reinterpret_cast<void*>(GetProcAddress(mod.handle, name));
+#else
+  return dlsym(mod.handle, name);
+#endif
+}
+
+bool is_system_library_path(std::string_view entry)
+{
+#ifdef _WIN32
+  std::string norm = fuckkeylogger::detail::to_lower_ascii(entry);
+  std::replace(norm.begin(), norm.end(), '\\', '/');
+  if (norm.find("/windows/system32/") != std::string::npos
+      || norm.find("/windows/syswow64/") != std::string::npos
+      || norm.find("/windows/winsxs/") != std::string::npos) {
+    return true;
+  }
+  return !fuckkeylogger::detail::ends_with_ascii_case_insensitive(norm, ".dll")
+      && !fuckkeylogger::detail::ends_with_ascii_case_insensitive(norm, ".asi");
+#else
+  return fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "/system/")
+      || fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "/vendor/")
+      || fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "/apex/")
+      || !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, ".so");
+#endif
+}
+
 bool try_hook_luajit()
 {
   if (g_luajit_hooked.load(std::memory_order_acquire)) return false;
@@ -1910,7 +2048,9 @@ bool try_hook_luajit()
     int rank = 3;
     if (fuckkeylogger::detail::contains_ascii_case_insensitive(path, "monetloader")
         || fuckkeylogger::detail::contains_ascii_case_insensitive(path, "moonloader")) rank = 0;
-    else if (fuckkeylogger::detail::contains_ascii_case_insensitive(path, "luajit")
+    else if (fuckkeylogger::detail::contains_ascii_case_insensitive(path, "lua51")
+        || fuckkeylogger::detail::contains_ascii_case_insensitive(path, "lua5.1")
+        || fuckkeylogger::detail::contains_ascii_case_insensitive(path, "luajit")
         || fuckkeylogger::detail::contains_ascii_case_insensitive(path, "liblua")) rank = 1;
     else if (fuckkeylogger::detail::contains_ascii_case_insensitive(path, "libmp")) rank = 2;
     libraries.emplace_back(path, rank);
@@ -1923,63 +2063,56 @@ bool try_hook_luajit()
       const std::string& entry = ranked_library.first;
       if (fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "fuckkeylogger")) continue;
       if (pass == 0) {
-        if (!fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "luajit")
-            && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "liblua")
-            && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "monetloader")
-            && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "moonloader")
-            && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "libmp")) continue;
+        if (ranked_library.second >= 3) continue;
       } else {
-        if (fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "/system/")
-            || fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "/vendor/")
-            || fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "/apex/")
-            || !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, ".so")) continue;
+        if (is_system_library_path(entry)) continue;
       }
 
-      void* h = dlopen(entry.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+      loaded_module_handle h = open_loaded_module(entry);
       if (!h) continue;
 
-      g_lua.loadx = reinterpret_cast<decltype(g_lua.loadx)>(dlsym(h, "lua_loadx"));
-      g_lua.load = reinterpret_cast<decltype(g_lua.load)>(dlsym(h, "lua_load"));
-      g_lua.loadbufferx = reinterpret_cast<decltype(g_lua.loadbufferx)>(dlsym(h, "luaL_loadbufferx"));
-      g_lua.loadbuffer = reinterpret_cast<decltype(g_lua.loadbuffer)>(dlsym(h, "luaL_loadbuffer"));
-      g_lua.loadfilex = reinterpret_cast<decltype(g_lua.loadfilex)>(dlsym(h, "luaL_loadfilex"));
-      g_lua.loadfile = reinterpret_cast<decltype(g_lua.loadfile)>(dlsym(h, "luaL_loadfile"));
-      g_lua.pcall = reinterpret_cast<decltype(g_lua.pcall)>(dlsym(h, "lua_pcall"));
-      g_lua.resume = reinterpret_cast<decltype(g_lua.resume)>(dlsym(h, "lua_resume"));
-      g_lua.call = reinterpret_cast<decltype(g_lua.call)>(dlsym(h, "lua_call"));
+      g_lua.loadx = reinterpret_cast<decltype(g_lua.loadx)>(resolve_module_symbol(h, "lua_loadx"));
+      g_lua.load = reinterpret_cast<decltype(g_lua.load)>(resolve_module_symbol(h, "lua_load"));
+      g_lua.loadbufferx = reinterpret_cast<decltype(g_lua.loadbufferx)>(resolve_module_symbol(h, "luaL_loadbufferx"));
+      g_lua.loadbuffer = reinterpret_cast<decltype(g_lua.loadbuffer)>(resolve_module_symbol(h, "luaL_loadbuffer"));
+      g_lua.loadfilex = reinterpret_cast<decltype(g_lua.loadfilex)>(resolve_module_symbol(h, "luaL_loadfilex"));
+      g_lua.loadfile = reinterpret_cast<decltype(g_lua.loadfile)>(resolve_module_symbol(h, "luaL_loadfile"));
+      g_lua.pcall = reinterpret_cast<decltype(g_lua.pcall)>(resolve_module_symbol(h, "lua_pcall"));
+      g_lua.resume = reinterpret_cast<decltype(g_lua.resume)>(resolve_module_symbol(h, "lua_resume"));
+      g_lua.call = reinterpret_cast<decltype(g_lua.call)>(resolve_module_symbol(h, "lua_call"));
 
-      g_lua.close = reinterpret_cast<decltype(g_lua.close)>(dlsym(h, "lua_close"));
-      g_lua.gettop = reinterpret_cast<decltype(g_lua.gettop)>(dlsym(h, "lua_gettop"));
-      g_lua.settop = reinterpret_cast<decltype(g_lua.settop)>(dlsym(h, "lua_settop"));
-      g_lua.checkstack = reinterpret_cast<decltype(g_lua.checkstack)>(dlsym(h, "lua_checkstack"));
-      g_lua.type = reinterpret_cast<decltype(g_lua.type)>(dlsym(h, "lua_type"));
-      g_lua.next = reinterpret_cast<decltype(g_lua.next)>(dlsym(h, "lua_next"));
-      g_lua.getstack = reinterpret_cast<decltype(g_lua.getstack)>(dlsym(h, "lua_getstack"));
-      g_lua.getinfo = reinterpret_cast<decltype(g_lua.getinfo)>(dlsym(h, "lua_getinfo"));
-      g_lua.tolstring = reinterpret_cast<decltype(g_lua.tolstring)>(dlsym(h, "lua_tolstring"));
-      g_lua.toboolean = reinterpret_cast<decltype(g_lua.toboolean)>(dlsym(h, "lua_toboolean"));
-      g_lua.tocfunction = reinterpret_cast<decltype(g_lua.tocfunction)>(dlsym(h, "lua_tocfunction"));
-      g_lua.topointer = reinterpret_cast<decltype(g_lua.topointer)>(dlsym(h, "lua_topointer"));
-      g_lua.pushnil = reinterpret_cast<decltype(g_lua.pushnil)>(dlsym(h, "lua_pushnil"));
-      g_lua.pushboolean = reinterpret_cast<decltype(g_lua.pushboolean)>(dlsym(h, "lua_pushboolean"));
-      g_lua.pushinteger = reinterpret_cast<decltype(g_lua.pushinteger)>(dlsym(h, "lua_pushinteger"));
-      g_lua.pushlstring = reinterpret_cast<decltype(g_lua.pushlstring)>(dlsym(h, "lua_pushlstring"));
-      g_lua.pushstring = reinterpret_cast<decltype(g_lua.pushstring)>(dlsym(h, "lua_pushstring"));
-      g_lua.pushvalue = reinterpret_cast<decltype(g_lua.pushvalue)>(dlsym(h, "lua_pushvalue"));
-      g_lua.pushcclosure = reinterpret_cast<decltype(g_lua.pushcclosure)>(dlsym(h, "lua_pushcclosure"));
-      g_lua.getfield = reinterpret_cast<decltype(g_lua.getfield)>(dlsym(h, "lua_getfield"));
-      g_lua.rawget = reinterpret_cast<decltype(g_lua.rawget)>(dlsym(h, "lua_rawget"));
-      g_lua.rawgeti = reinterpret_cast<decltype(g_lua.rawgeti)>(dlsym(h, "lua_rawgeti"));
-      g_lua.rawset = reinterpret_cast<decltype(g_lua.rawset)>(dlsym(h, "lua_rawset"));
-      g_lua.rawequal = reinterpret_cast<decltype(g_lua.rawequal)>(dlsym(h, "lua_rawequal"));
-      g_lua.ref = reinterpret_cast<decltype(g_lua.ref)>(dlsym(h, "luaL_ref"));
-      g_lua.unref = reinterpret_cast<decltype(g_lua.unref)>(dlsym(h, "luaL_unref"));
-      g_lua.createtable = reinterpret_cast<decltype(g_lua.createtable)>(dlsym(h, "lua_createtable"));
-      g_lua.getmetatable = reinterpret_cast<decltype(g_lua.getmetatable)>(dlsym(h, "lua_getmetatable"));
-      g_lua.error = reinterpret_cast<decltype(g_lua.error)>(dlsym(h, "lua_error"));
+      g_lua.close = reinterpret_cast<decltype(g_lua.close)>(resolve_module_symbol(h, "lua_close"));
+      g_lua.gettop = reinterpret_cast<decltype(g_lua.gettop)>(resolve_module_symbol(h, "lua_gettop"));
+      g_lua.settop = reinterpret_cast<decltype(g_lua.settop)>(resolve_module_symbol(h, "lua_settop"));
+      g_lua.checkstack = reinterpret_cast<decltype(g_lua.checkstack)>(resolve_module_symbol(h, "lua_checkstack"));
+      g_lua.type = reinterpret_cast<decltype(g_lua.type)>(resolve_module_symbol(h, "lua_type"));
+      g_lua.next = reinterpret_cast<decltype(g_lua.next)>(resolve_module_symbol(h, "lua_next"));
+      g_lua.getstack = reinterpret_cast<decltype(g_lua.getstack)>(resolve_module_symbol(h, "lua_getstack"));
+      g_lua.getinfo = reinterpret_cast<decltype(g_lua.getinfo)>(resolve_module_symbol(h, "lua_getinfo"));
+      g_lua.tolstring = reinterpret_cast<decltype(g_lua.tolstring)>(resolve_module_symbol(h, "lua_tolstring"));
+      g_lua.toboolean = reinterpret_cast<decltype(g_lua.toboolean)>(resolve_module_symbol(h, "lua_toboolean"));
+      g_lua.tocfunction = reinterpret_cast<decltype(g_lua.tocfunction)>(resolve_module_symbol(h, "lua_tocfunction"));
+      g_lua.topointer = reinterpret_cast<decltype(g_lua.topointer)>(resolve_module_symbol(h, "lua_topointer"));
+      g_lua.pushnil = reinterpret_cast<decltype(g_lua.pushnil)>(resolve_module_symbol(h, "lua_pushnil"));
+      g_lua.pushboolean = reinterpret_cast<decltype(g_lua.pushboolean)>(resolve_module_symbol(h, "lua_pushboolean"));
+      g_lua.pushinteger = reinterpret_cast<decltype(g_lua.pushinteger)>(resolve_module_symbol(h, "lua_pushinteger"));
+      g_lua.pushlstring = reinterpret_cast<decltype(g_lua.pushlstring)>(resolve_module_symbol(h, "lua_pushlstring"));
+      g_lua.pushstring = reinterpret_cast<decltype(g_lua.pushstring)>(resolve_module_symbol(h, "lua_pushstring"));
+      g_lua.pushvalue = reinterpret_cast<decltype(g_lua.pushvalue)>(resolve_module_symbol(h, "lua_pushvalue"));
+      g_lua.pushcclosure = reinterpret_cast<decltype(g_lua.pushcclosure)>(resolve_module_symbol(h, "lua_pushcclosure"));
+      g_lua.getfield = reinterpret_cast<decltype(g_lua.getfield)>(resolve_module_symbol(h, "lua_getfield"));
+      g_lua.rawget = reinterpret_cast<decltype(g_lua.rawget)>(resolve_module_symbol(h, "lua_rawget"));
+      g_lua.rawgeti = reinterpret_cast<decltype(g_lua.rawgeti)>(resolve_module_symbol(h, "lua_rawgeti"));
+      g_lua.rawset = reinterpret_cast<decltype(g_lua.rawset)>(resolve_module_symbol(h, "lua_rawset"));
+      g_lua.rawequal = reinterpret_cast<decltype(g_lua.rawequal)>(resolve_module_symbol(h, "lua_rawequal"));
+      g_lua.ref = reinterpret_cast<decltype(g_lua.ref)>(resolve_module_symbol(h, "luaL_ref"));
+      g_lua.unref = reinterpret_cast<decltype(g_lua.unref)>(resolve_module_symbol(h, "luaL_unref"));
+      g_lua.createtable = reinterpret_cast<decltype(g_lua.createtable)>(resolve_module_symbol(h, "lua_createtable"));
+      g_lua.getmetatable = reinterpret_cast<decltype(g_lua.getmetatable)>(resolve_module_symbol(h, "lua_getmetatable"));
+      g_lua.error = reinterpret_cast<decltype(g_lua.error)>(resolve_module_symbol(h, "lua_error"));
 
       if (!has_lua_wrap_api() || !has_lua_loader_api()) {
-        dlclose(h);
+        close_loaded_module(h);
         continue;
       }
 
@@ -2045,9 +2178,10 @@ bool try_hook_luajit()
             entry.c_str(), reinterpret_cast<void*>(g_lua.loadx),
             reinterpret_cast<void*>(g_lua.load), reinterpret_cast<void*>(g_lua.pcall),
             reinterpret_cast<void*>(g_lua.resume), reinterpret_cast<void*>(g_lua.call));
+        close_loaded_module(h);
         return true;
       }
-      dlclose(h);
+      close_loaded_module(h);
     }
   }
   return false;
@@ -2106,6 +2240,7 @@ struct ssl_slots {
 std::atomic<std::size_t> g_ssl_w_idx { 0 }, g_ssl_w_ex_idx { 0 }, g_ssl_c_idx { 0 }, g_ssl_s_idx { 0 }, g_ssl_f_idx { 0 };
 std::mutex g_ssl_hook_mutex;
 
+#ifndef _WIN32
 monethook::hook<ssize_t(int, const void*, size_t, int)> o_send;
 ssize_t h_send(int fd, const void* buf, size_t len, int flags)
 {
@@ -2136,11 +2271,15 @@ int h_close(int fd)
   if (fd >= 0) fuckkeylogger::hooks::detail::clear_connection_state(static_cast<std::uintptr_t>(fd) + 1u);
   return o_close(fd);
 }
+#endif
 
 void try_monitor_native_network()
 {
   if (!fuckkeylogger::core::monitor_native_network()) return;
 
+#ifdef _WIN32
+  fuckkeylogger::hooks::win::monitor_native_network(&inspect_win_http_buffer);
+#else
   if (!g_native_net_hooked.load(std::memory_order_acquire) || !o_close.applied()) {
     if (void* h = dlopen("libc.so", RTLD_LAZY | RTLD_NOLOAD)) {
       if (!o_send.applied()) {
@@ -2174,15 +2313,18 @@ void try_monitor_native_network()
       g_native_net_hooked.store(o_send.applied() && o_sendto.applied(), std::memory_order_release);
     }
   }
+#endif
 
   monethook::library_map::snapshot();
   const auto library_paths = monethook::library_map::snapshot_copy();
   for (const auto& entry : library_paths) {
     if (!fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "ssl")
+        && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "ssleay")
         && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "conscrypt")
         && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "curl")
-        && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "monetloader")) continue;
-    void* h = dlopen(entry.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "monetloader")
+        && !fuckkeylogger::detail::contains_ascii_case_insensitive(entry, "moonloader")) continue;
+    loaded_module_handle h = open_loaded_module(entry);
     if (!h) continue;
 
     auto hook_slot = [](void* sym, auto& counter, auto apply_fn) {
@@ -2204,36 +2346,36 @@ void try_monitor_native_network()
       else unmark_address_hooked(addr);
     };
 
-    hook_slot(dlsym(h, "SSL_write"), g_ssl_w_idx, [&](auto tag, std::uintptr_t a) {
+    hook_slot(resolve_module_symbol(h, "SSL_write"), g_ssl_w_idx, [&](auto tag, std::uintptr_t a) {
       using S = decltype(tag);
       S::o_write = { a, S::h_write };
       if (!hook_succeeded(S::o_write.apply())) return false;
       fuckkeylogger::core::log_info("Installed SSL_write hook in '%s'", entry.c_str());
       return true;
     });
-    hook_slot(dlsym(h, "SSL_write_ex"), g_ssl_w_ex_idx, [&](auto tag, std::uintptr_t a) {
+    hook_slot(resolve_module_symbol(h, "SSL_write_ex"), g_ssl_w_ex_idx, [&](auto tag, std::uintptr_t a) {
       using S = decltype(tag);
       S::o_write_ex = { a, S::h_write_ex };
       if (!hook_succeeded(S::o_write_ex.apply())) return false;
       fuckkeylogger::core::log_info("Installed SSL_write_ex hook in '%s'", entry.c_str());
       return true;
     });
-    hook_slot(dlsym(h, "SSL_ctrl"), g_ssl_c_idx, [](auto tag, std::uintptr_t a) {
+    hook_slot(resolve_module_symbol(h, "SSL_ctrl"), g_ssl_c_idx, [](auto tag, std::uintptr_t a) {
       using S = decltype(tag);
       S::o_ctrl = { a, S::h_ctrl };
       return hook_succeeded(S::o_ctrl.apply());
     });
-    hook_slot(dlsym(h, "SSL_set_tlsext_host_name"), g_ssl_s_idx, [](auto tag, std::uintptr_t a) {
+    hook_slot(resolve_module_symbol(h, "SSL_set_tlsext_host_name"), g_ssl_s_idx, [](auto tag, std::uintptr_t a) {
       using S = decltype(tag);
       S::o_sni = { a, S::h_sni };
       return hook_succeeded(S::o_sni.apply());
     });
-    hook_slot(dlsym(h, "SSL_free"), g_ssl_f_idx, [](auto tag, std::uintptr_t a) {
+    hook_slot(resolve_module_symbol(h, "SSL_free"), g_ssl_f_idx, [](auto tag, std::uintptr_t a) {
       using S = decltype(tag);
       S::o_free = { a, S::h_free };
       return hook_succeeded(S::o_free.apply());
     });
-    dlclose(h);
+    close_loaded_module(h);
   }
 }
 
@@ -2253,9 +2395,13 @@ bool restore_ssl_slot()
 bool restore_all_hooks()
 {
   bool restored = true;
+#ifdef _WIN32
+  restored = fuckkeylogger::hooks::win::restore_native_network_hooks() && restored;
+#else
   restored = restore_hook(o_send) && restored;
   restored = restore_hook(o_sendto) && restored;
   restored = restore_hook(o_close) && restored;
+#endif
   restored = restore_ssl_slot<0>() && restored;
   restored = restore_ssl_slot<1>() && restored;
   restored = restore_ssl_slot<2>() && restored;

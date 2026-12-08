@@ -1,23 +1,33 @@
 # FuckKeylogger
 
-FuckKeylogger is an Android AML mod for MonetLoader-compatible Lua runtimes. It scans scripts and monitors selected network calls for HTTP, HTTPS, and WebSocket URLs. Depending on the configuration, it can block detected requests and unload the script associated with a detection.
+FuckKeylogger is a security plugin for Android AML (MonetLoader) and Windows GTA: San Andreas / SA-MP (`FuckKeylogger.asi` via ASI Loader + MoonLoader). It scans scripts and monitors selected network calls for HTTP, HTTPS, and WebSocket URLs. Depending on the configuration, it can block detected requests and unload the Lua script associated with a detection.
 
 A URL alone does not establish malicious intent. Review alerts and trust legitimate scripts or domains as needed. FuckKeylogger is not a firewall and does not inspect game packets or modify responses.
 
 ## Installation
 
+### Android (AML + MonetLoader)
+
 1. Copy the `libFuckKeylogger.so` build for your device's ABI to the game's AML mods folder.
 2. Copy `FuckKeylogger.lua` to the top-level `monetloader` scripts folder.
 3. Start the game and wait for SA-MP to load. Use `/fkl` to open settings if mimgui is available.
 
-The `FuckKeylogger-all` CI artifact contains libraries for `armeabi-v7a` and `arm64-v8a`, the companion Lua script, and `include/FuckKeyloggerAPI.h`. Alerts appear in SA-MP chat; blocked requests also produce an AML toast.
+### Windows PC (ASI Loader + SA-MP / MoonLoader)
+
+1. Install an ASI Loader (such as Silent's ASI Loader or Ultimate ASI Loader) in your GTA San Andreas directory.
+2. Copy `FuckKeylogger.asi` (32-bit x86) to your GTA San Andreas root folder (or `scripts/` / `plugins/`).
+3. Optional (for Lua settings UI and automatic script unloading): install MoonLoader (`MoonLoader.asi` + `lua51.dll`) and copy `FuckKeylogger.lua` into `moonloader/`. Use `/fkl` (with SAMPFUNCS) or `F10` (when SAMPFUNCS is absent and `mimgui` is installed) to open settings.
+
+The `FuckKeylogger-all` CI artifact contains libraries for `armeabi-v7a` and `arm64-v8a`, `win32/FuckKeylogger.asi`, the companion Lua script, and `include/FuckKeyloggerAPI.h`. Alerts appear in SA-MP chat; blocked requests on Android also produce an AML toast.
 
 ## How it works
 
 - At startup, scans `.lua` and `.luac` files in MonetLoader and MoonLoader script folders, excluding `lib`.
-- Inspects Lua chunks through LuaJIT or Lua loader hooks.
+- Inspects Lua chunks through LuaJIT or Lua loader hooks (`lua51.dll` / `MoonLoader.asi` on Windows, `libmonetloader.so` / `libluajit.so` on Android).
 - Wraps HTTP and socket modules including LuaSocket, LuaSec, requests and Copas. It also checks lua-http constructors and request `:go()`, `ws.connect`, `luaws.connect`, `luajit-request.send`, and Lua-cURL `easy` options.
-- When available, hooks native `send`, `sendto`, `SSL_write` and `SSL_write_ex` to inspect HTTP/1 traffic. The TLS hooks inspect plaintext before encryption, including calls made through LuaJIT FFI.
+- When available, hooks native network and TLS APIs:
+  - **Android**: `send`, `sendto`, `SSL_write`, `SSL_write_ex`.
+  - **Windows**: Winsock2 (`send`, `sendto`, `WSASend`, `WSASendTo`, `closesocket`), WinINet (`InternetOpenUrlA/W`, `InternetConnectA/W`, `HttpOpenRequestA/W`, `HttpSendRequestA/W`, `HttpSendRequestExA/W`), WinHTTP (`WinHttpConnect`, `WinHttpOpenRequest`, `WinHttpSendRequest`), URLMon (`URLDownloadToFileA/W`, `URLDownloadToCacheFileA/W`, `URLOpenStreamA/W`, `URLOpenBlockingStreamA/W`), Schannel (`InitializeSecurityContextA/W`, `EncryptMessage`), and OpenSSL (`SSL_write`, `SSL_write_ex`). Native calls resolve the calling module (`.asi`, `.sf`, `.dll`) via stack backtrace.
 - Excludes trusted domains and supports a trusted-script list. Blocking and automatic unloading are configurable.
 
 The native mod queues unload requests and processes them on MonetLoader's main thread through the trusted companion Lua state. It uses MonetLoader's `script.list()` and `:unload()` bindings; the watcher thread does not call Lua or destroy scripts. Matching retries for up to 15 seconds while a script loads. A filename or relative path must identify one loaded script; failures are reported in chat. Successful unloads suppress duplicates for 30 seconds.
@@ -76,6 +86,25 @@ The combined artifact includes `FuckKeyloggerAPI.h`. `FuckKeylogger_GetAPI()` re
 `inspect_lua_buffer` returns `1` for a flagged buffer, `0` for a clean one, and `-1` on failure. The unload and URL accessors return `1` when a value is available, `0` when there is none, and `-1` if the output buffer is too small or the call fails. A pending unload request stays queued when the buffer is too small. The native dispatcher handles automatic unloads; the accessor remains available for compatibility.
 
 ## Build
+
+### Windows `.asi` (32-bit x86)
+
+Requirements: CMake 3.21 or newer, Ninja, and either MinGW-w64 (`i686-w64-mingw32-g++-posix`) or MSVC (Win32 / x86).
+
+```bash
+cmake -S . -B build-win32 -G Ninja \
+  -DCMAKE_SYSTEM_NAME=Windows \
+  -DCMAKE_SYSTEM_PROCESSOR=x86 \
+  -DCMAKE_C_COMPILER=i686-w64-mingw32-gcc-posix \
+  -DCMAKE_CXX_COMPILER=i686-w64-mingw32-g++-posix \
+  -DCMAKE_RC_COMPILER=i686-w64-mingw32-windres \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win32 --target FuckKeylogger --parallel 2
+```
+
+This produces `build-win32/FuckKeylogger.asi` with a statically linked C/C++ runtime (no external MinGW or LuaJIT DLL dependencies).
+
+### Android `.so`
 
 Requirements: CMake 3.21 or newer, Ninja, Android NDK r30, Android API 21, and the static C++ runtime.
 

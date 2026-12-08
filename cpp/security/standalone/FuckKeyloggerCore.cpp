@@ -19,16 +19,27 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
-#include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <system_error>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -89,6 +100,25 @@ std::string samp_chat_color_tag(std::uint32_t color)
 
 std::string filesystem_object_identity(const std::filesystem::path& path)
 {
+#ifdef _WIN32
+  const HANDLE file = CreateFileW(path.c_str(), 0,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    BY_HANDLE_FILE_INFORMATION info {};
+    const BOOL ok = GetFileInformationByHandle(file, &info);
+    CloseHandle(file);
+    if (ok) {
+      const unsigned long long index = (static_cast<unsigned long long>(info.nFileIndexHigh) << 32)
+          | static_cast<unsigned long long>(info.nFileIndexLow);
+      return "winid:" + std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(index);
+    }
+  }
+  std::error_code ec;
+  const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+  return "path:" + fuckkeylogger::detail::to_lower_ascii(
+      fuckkeylogger::detail::path_to_utf8(ec ? path.lexically_normal() : canonical));
+#else
   struct stat info {};
   if (::stat(path.c_str(), &info) == 0 && info.st_ino != 0) {
     return "inode:" + std::to_string(static_cast<unsigned long long>(info.st_dev)) + ":"
@@ -98,6 +128,7 @@ std::string filesystem_object_identity(const std::filesystem::path& path)
   std::error_code ec;
   const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
   return "path:" + (ec ? path.lexically_normal() : canonical).generic_string();
+#endif
 }
 
 std::string script_name_from_context(std::string_view context)
@@ -118,14 +149,33 @@ std::string network_layer_label(std::string_view layer)
   if (layer == "lua_ssl_send") return "Lua TLS";
   if (layer == "runtime_tls") return "native TLS";
   if (layer == "runtime_http") return "native HTTP";
+  if (layer == "wininet") return "WinINet";
+  if (layer == "winhttp") return "WinHTTP";
+  if (layer == "urlmon") return "URLMon";
+  if (layer == "schannel") return "Schannel TLS";
+  if (layer == "libcurl") return "libcurl";
   if (layer == "script") return "the script scan";
   return layer.empty() ? "an unknown source" : std::string(layer);
 }
 
+bool is_native_network_layer(std::string_view layer)
+{
+  return layer == "runtime_tls" || layer == "runtime_http"
+      || layer == "wininet" || layer == "winhttp"
+      || layer == "urlmon" || layer == "schannel" || layer == "libcurl";
+}
+
 std::string url_alert_location(std::string_view layer, std::string_view script_name)
 {
-  if (layer == "runtime_tls") return "native TLS traffic";
+  if (!script_name.empty() && script_name != "unknown script" && is_native_network_layer(layer)) {
+    return "module '" + std::string(script_name) + "'";
+  }
+  if (layer == "runtime_tls" || layer == "schannel") return "native TLS traffic";
   if (layer == "runtime_http") return "native HTTP traffic";
+  if (layer == "wininet") return "WinINet traffic";
+  if (layer == "winhttp") return "WinHTTP traffic";
+  if (layer == "urlmon") return "URLMon traffic";
+  if (layer == "libcurl") return "libcurl traffic";
   if (script_name.empty() || script_name == "unknown script") {
     if (layer == "lua_http") return "Lua HTTP traffic";
     if (layer == "lua_sock_send") return "Lua socket traffic";
@@ -189,6 +239,48 @@ bool save_config_file(const std::filesystem::path& path, const fuckkeylogger::co
   rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
   if (!doc.Accept(writer)) return false;
 
+#ifdef _WIN32
+  static std::atomic<unsigned long long> temp_seq { 0 };
+  const std::filesystem::path directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  std::filesystem::path temp_path;
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    temp_path = directory / fuckkeylogger::detail::utf8_to_path(
+        "." + fuckkeylogger::detail::path_to_utf8(path.filename())
+        + ".tmp." + std::to_string(GetCurrentProcessId())
+        + "." + std::to_string(temp_seq.fetch_add(1, std::memory_order_relaxed)));
+    handle = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) break;
+    if (GetLastError() != ERROR_FILE_EXISTS) return false;
+  }
+  if (handle == INVALID_HANDLE_VALUE) return false;
+
+  const char* data = buffer.GetString();
+  const std::size_t size = buffer.GetSize();
+  std::size_t written = 0;
+  bool ok = true;
+  while (written < size) {
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size - written, 1024u * 1024u));
+    DWORD just_written = 0;
+    if (!WriteFile(handle, data + written, chunk, &just_written, nullptr) || just_written == 0) {
+      ok = false;
+      break;
+    }
+    written += static_cast<std::size_t>(just_written);
+  }
+  if (ok && !FlushFileBuffers(handle)) ok = false;
+  if (!CloseHandle(handle)) ok = false;
+  if (ok && !MoveFileExW(temp_path.c_str(), path.c_str(),
+          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    ok = false;
+  }
+  if (!ok) {
+    DeleteFileW(temp_path.c_str());
+    return false;
+  }
+  return true;
+#else
   const std::filesystem::path directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
   const std::string temporary_pattern = (directory / ("." + path.filename().string() + ".tmp.XXXXXX")).string();
   std::vector<char> temporary_name(temporary_pattern.begin(), temporary_pattern.end());
@@ -229,6 +321,7 @@ bool save_config_file(const std::filesystem::path& path, const fuckkeylogger::co
     (void)::close(directory_fd);
   }
   return true;
+#endif
 }
 
 std::string_view trim_ascii(std::string_view value)
@@ -321,7 +414,8 @@ bool update_config_and_save(Change&& change, bool clear_pending_unloads = false)
     g_runtime_native_network.store(g_config.monitor_native_network, std::memory_order_release);
   }
   if (!path.empty() && !save_config_file(path, next)) {
-    fuckkeylogger::core::log_error("Could not save settings to '%s'.", path.c_str());
+    fuckkeylogger::core::log_error("Could not save settings to '%s'.",
+        fuckkeylogger::detail::path_to_utf8(path).c_str());
     fuckkeylogger::core::samp_add_chat_message(
         "Settings applied for this session, but could not be saved to disk.", kSampChatWarningColor);
     return false;
@@ -347,20 +441,27 @@ void add_unique_path(std::vector<std::filesystem::path>& out, const std::filesys
 void discover_storage_paths()
 {
   g_storage_roots.clear();
-  std::string pkg;
-  if (std::ifstream ifs("/proc/self/cmdline", std::ios::binary); ifs) {
-    std::getline(ifs, pkg, '\0');
-    if (auto colon = pkg.find(':'); colon != std::string::npos) pkg.resize(colon);
-  }
-
   auto add_root = [&](const std::filesystem::path& p) {
     if (p.empty()) return;
     if (p.filename() == "files" && p.has_parent_path()) add_unique_path(g_storage_roots, p.parent_path());
     add_unique_path(g_storage_roots, p);
   };
 
-  add_root(g_aml_data_root_path);
-  add_root(g_aml_data_path);
+  add_root(fuckkeylogger::detail::utf8_to_path(g_aml_data_root_path));
+  add_root(fuckkeylogger::detail::utf8_to_path(g_aml_data_path));
+
+#ifdef _WIN32
+  wchar_t exe_path[MAX_PATH * 4] {};
+  const DWORD len = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(sizeof(exe_path) / sizeof(exe_path[0])));
+  if (len > 0 && len < sizeof(exe_path) / sizeof(exe_path[0])) {
+    add_unique_path(g_storage_roots, std::filesystem::path(std::wstring_view(exe_path, len)).parent_path());
+  }
+#else
+  std::string pkg;
+  if (std::ifstream ifs("/proc/self/cmdline", std::ios::binary); ifs) {
+    std::getline(ifs, pkg, '\0');
+    if (auto colon = pkg.find(':'); colon != std::string::npos) pkg.resize(colon);
+  }
   if (!pkg.empty()) {
     add_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/media") / pkg);
     add_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/data") / pkg / "files");
@@ -368,6 +469,7 @@ void discover_storage_paths()
     add_unique_path(g_storage_roots, std::filesystem::path("/sdcard/Android/media") / pkg);
     add_unique_path(g_storage_roots, std::filesystem::path("/sdcard/Android/data") / pkg / "files");
   }
+#endif
 
   std::error_code ec;
   std::filesystem::path chosen_root;
@@ -391,14 +493,15 @@ void discover_storage_paths()
     }
   }
 
+  const std::filesystem::path custom_config_dir = fuckkeylogger::detail::utf8_to_path(g_aml_config_path);
   if (!chosen_root.empty()) {
     std::filesystem::path base = !loader_subdir.empty() ? (chosen_root / loader_subdir) : (chosen_root / "FuckKeylogger");
     g_config_path = !loader_subdir.empty() ? (base / "security" / "FuckKeylogger.json")
-        : (!g_aml_config_path.empty() ? (std::filesystem::path(g_aml_config_path) / "FuckKeylogger.json") : (base / "FuckKeylogger.json"));
+        : (!custom_config_dir.empty() ? (custom_config_dir / "FuckKeylogger.json") : (base / "FuckKeylogger.json"));
     g_log_path = !loader_subdir.empty() ? (base / "logs" / "FuckKeylogger.log") : (base / "FuckKeylogger.log");
-  } else if (!g_aml_config_path.empty()) {
-    g_config_path = std::filesystem::path(g_aml_config_path) / "FuckKeylogger.json";
-    g_log_path = std::filesystem::path(g_aml_config_path) / "FuckKeylogger.log";
+  } else if (!custom_config_dir.empty()) {
+    g_config_path = custom_config_dir / "FuckKeylogger.json";
+    g_log_path = custom_config_dir / "FuckKeylogger.log";
   }
 }
 
@@ -418,7 +521,11 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
   if (g_log_file.is_open()) {
     std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     std::tm tm_now {};
+#ifdef _WIN32
+    localtime_s(&tm_now, &tt);
+#else
     localtime_r(&tt, &tm_now);
+#endif
     char ts[32];
     std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
     g_log_file << "[" << ts << "] (" << level << ") " << buf << '\n';
@@ -429,6 +536,41 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
 }
 
 namespace fuckkeylogger::detail {
+
+std::string path_to_utf8(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+  const std::wstring wide = path.generic_wstring();
+  if (wide.empty()) return {};
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+      nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<std::size_t>(needed), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+          out.data(), needed, nullptr, nullptr) <= 0) {
+    return {};
+  }
+  return out;
+#else
+  return path.generic_string();
+#endif
+}
+
+std::filesystem::path utf8_to_path(std::string_view utf8)
+{
+  if (utf8.empty()) return {};
+#ifdef _WIN32
+  const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return std::filesystem::path(utf8);
+  std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), needed) <= 0) {
+    return std::filesystem::path(utf8);
+  }
+  return std::filesystem::path(std::move(wide));
+#else
+  return std::filesystem::path(utf8);
+#endif
+}
 
 bool is_host_trusted(std::string_view host)
 {
@@ -560,7 +702,7 @@ void fuckkeylogger::core::init()
     started_config_path = g_config_path;
   }
   log_info("FuckKeylogger started. Settings: %s",
-      started_config_path.empty() ? "in memory" : started_config_path.c_str());
+      started_config_path.empty() ? "in memory" : fuckkeylogger::detail::path_to_utf8(started_config_path).c_str());
 }
 
 void fuckkeylogger::core::reload_config()
@@ -575,13 +717,14 @@ void fuckkeylogger::core::reload_config()
   config next;
   next = fuckkeylogger::config {};
   if (!cfg_path.empty()) {
+    const std::string cfg_utf8 = fuckkeylogger::detail::path_to_utf8(cfg_path);
     std::error_code ec;
     const bool exists = std::filesystem::exists(cfg_path, ec);
     if (!exists && !ec) {
       if (!save_config_file(cfg_path, next)) {
-        log_error("Could not create settings at '%s'.", cfg_path.c_str());
+        log_error("Could not create settings at '%s'.", cfg_utf8.c_str());
       } else {
-        log_info("Created default settings at '%s'.", cfg_path.c_str());
+        log_info("Created default settings at '%s'.", cfg_utf8.c_str());
       }
     } else if (std::ifstream ifs(cfg_path); ifs) {
       rapidjson::IStreamWrapper wrapper(ifs);
@@ -596,14 +739,14 @@ void fuckkeylogger::core::reload_config()
         }
         if (pr.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) {
           if (!save_config_file(cfg_path, next)) {
-            log_error("Could not write default settings to '%s'.", cfg_path.c_str());
+            log_error("Could not write default settings to '%s'.", cfg_utf8.c_str());
           }
         }
       } else {
         apply_config_document(doc, next);
       }
     } else {
-      log_error("Could not read settings from '%s'. Using default settings.", cfg_path.c_str());
+      log_error("Could not read settings from '%s'. Using default settings.", cfg_utf8.c_str());
     }
   }
 
@@ -731,13 +874,13 @@ std::string fuckkeylogger::detail::normalize_script_path(std::string_view script
   std::string path(script_path);
   while (!path.empty() && (path.front() == '@' || path.front() == '=')) path.erase(path.begin());
   std::replace(path.begin(), path.end(), '\\', '/');
-  std::filesystem::path input(path);
+  std::filesystem::path input = utf8_to_path(path);
   if (input.is_absolute()) {
     std::error_code ec;
     const std::filesystem::path canonical = std::filesystem::weakly_canonical(input, ec);
-    path = (ec ? input.lexically_normal() : canonical).generic_string();
+    path = path_to_utf8(ec ? input.lexically_normal() : canonical);
   } else {
-    path = input.lexically_normal().generic_string();
+    path = path_to_utf8(input.lexically_normal());
   }
   return path;
 }
@@ -903,7 +1046,7 @@ bool fuckkeylogger::core::is_chunk_trusted(std::string_view chunk_name, std::str
 
 bool fuckkeylogger::core::is_path_trusted(const std::filesystem::path& path, std::string_view sha256_hex)
 {
-  return is_chunk_trusted(path.generic_string(), sha256_hex);
+  return is_chunk_trusted(fuckkeylogger::detail::path_to_utf8(path), sha256_hex);
 }
 
 bool fuckkeylogger::core::should_block_url(const detected_url& url)
@@ -949,7 +1092,8 @@ fuckkeylogger::inspection_result fuckkeylogger::core::inspect_buffer(
 
 fuckkeylogger::inspection_result fuckkeylogger::core::inspect_file(const std::filesystem::path& path)
 {
-  if (is_lib_path(path.generic_string())) return {};
+  const std::string path_utf8 = fuckkeylogger::detail::path_to_utf8(path);
+  if (is_lib_path(path_utf8)) return {};
   std::error_code ec;
   if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) return {};
   std::ifstream file(path, std::ios::binary);
@@ -972,7 +1116,7 @@ fuckkeylogger::inspection_result fuckkeylogger::core::inspect_file(const std::fi
     if (bytes_read < 0 || (!file && !file.eof())) return {};
     content.resize(static_cast<std::size_t>(bytes_read));
   }
-  return inspect_source(content.data(), content.size(), path.generic_string(), full_hash);
+  return inspect_source(content.data(), content.size(), path_utf8, full_hash);
 }
 
 void fuckkeylogger::core::scan_disk_scripts()
@@ -982,7 +1126,7 @@ void fuckkeylogger::core::scan_disk_scripts()
   std::error_code ec;
   std::size_t total = 0;
   std::size_t flagged = 0;
-  // Android storage aliases can expose the same directory under multiple paths.
+  // Storage aliases can expose the same directory under multiple paths.
   std::unordered_set<std::string> scanned_directories;
   std::unordered_set<std::string> scanned_files;
   for (const auto& root : g_storage_roots) {
@@ -995,22 +1139,25 @@ void fuckkeylogger::core::scan_disk_scripts()
            it != end; it.increment(ec)) {
         if (ec) { ec.clear(); continue; }
         const auto path = it->path();
-        if (it->is_directory(ec) && fuckkeylogger::detail::to_lower_ascii(path.filename().string()) == "lib") {
+        if (it->is_directory(ec)
+            && fuckkeylogger::detail::to_lower_ascii(fuckkeylogger::detail::path_to_utf8(path.filename())) == "lib") {
           it.disable_recursion_pending();
           continue;
         }
         if (!it->is_regular_file(ec)) continue;
-        const std::string ext = fuckkeylogger::detail::to_lower_ascii(path.extension().string());
-        if ((ext != ".lua" && ext != ".luac") || is_lib_path(path.generic_string())) continue;
+        const std::string ext = fuckkeylogger::detail::to_lower_ascii(
+            fuckkeylogger::detail::path_to_utf8(path.extension()));
+        const std::string path_utf8 = fuckkeylogger::detail::path_to_utf8(path);
+        if ((ext != ".lua" && ext != ".luac") || is_lib_path(path_utf8)) continue;
         if (!scanned_files.insert(filesystem_object_identity(path)).second) continue;
 
         ++total;
         const auto result = inspect_file(path);
         if (!result.flagged) continue;
         ++flagged;
-        log_warn("Flagged script '%s': %s", path.c_str(), result.reason.c_str());
-        request_script_unload(path.generic_string());
-        for (const auto& url : result.urls) record_detected_url(url, path.generic_string(), false);
+        log_warn("Flagged script '%s': %s", path_utf8.c_str(), result.reason.c_str());
+        request_script_unload(path_utf8);
+        for (const auto& url : result.urls) record_detected_url(url, path_utf8, false);
       }
     }
   }
@@ -1107,6 +1254,24 @@ void format_request_value(const rapidjson::Value& value, std::string& out, unsig
 void append_request_file(const std::filesystem::path& path, std::string_view text)
 {
   // Request logs can contain credentials. Do not follow a symlink when opening them.
+#ifdef _WIN32
+  const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  BY_HANDLE_FILE_INFORMATION info {};
+  if (GetFileInformationByHandle(file, &info)
+      && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+      const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(text.size() - pos, 1024u * 1024u));
+      DWORD written = 0;
+      if (!WriteFile(file, text.data() + pos, chunk, &written, nullptr) || written == 0) break;
+      pos += static_cast<std::size_t>(written);
+    }
+  }
+  CloseHandle(file);
+#else
   const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0) return;
   struct stat st {};
@@ -1120,6 +1285,7 @@ void append_request_file(const std::filesystem::path& path, std::string_view tex
     }
   }
   close(fd);
+#endif
 }
 
 }
@@ -1166,16 +1332,16 @@ void fuckkeylogger::core::record_detected_url(const detected_url& url, std::stri
 
   const std::string script_name = script_name_from_context(source);
   const std::string layer = network_layer_label(url.layer);
-  const bool named_script = !script_name.empty() && script_name != "unknown script"
+  const bool named_origin = !script_name.empty() && script_name != "unknown script"
       && url.layer != "runtime_tls" && url.layer != "runtime_http";
   if (blocked) {
-    if (named_script) {
+    if (named_origin) {
       log_warn("Blocked %s request from '%s': %s", layer.c_str(), script_name.c_str(), url.url.c_str());
     } else {
       log_warn("Blocked %s request: %s", layer.c_str(), url.url.c_str());
     }
   } else {
-    if (named_script) {
+    if (named_origin) {
       log_info("Detected URL in %s from '%s': %s", layer.c_str(), script_name.c_str(), url.url.c_str());
     } else {
       log_info("Detected URL in %s: %s", layer.c_str(), url.url.c_str());
