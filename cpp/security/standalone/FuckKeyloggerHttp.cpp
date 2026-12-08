@@ -45,18 +45,15 @@ bool is_url_char(unsigned char value) noexcept
 
 std::size_t find_url_scheme(std::string_view text, std::size_t start, std::size_t& scheme_length)
 {
-  static constexpr std::string_view https_scheme = "https://";
-  static constexpr std::string_view http_scheme = "http://";
   for (std::size_t pos = start; pos < text.size(); ++pos) {
-    if (fuckkeylogger::detail::ascii_lower(static_cast<unsigned char>(text[pos])) != 'h') continue;
+    const unsigned char initial = fuckkeylogger::detail::ascii_lower(static_cast<unsigned char>(text[pos]));
+    if (initial != 'h' && initial != 'w') continue;
     const std::string_view candidate = text.substr(pos);
-    if (fuckkeylogger::detail::starts_with_ascii_case_insensitive(candidate, https_scheme)) {
-      scheme_length = https_scheme.size();
-      return pos;
-    }
-    if (fuckkeylogger::detail::starts_with_ascii_case_insensitive(candidate, http_scheme)) {
-      scheme_length = http_scheme.size();
-      return pos;
+    for (const std::string_view scheme : { "https://", "http://", "wss://", "ws://" }) {
+      if (fuckkeylogger::detail::starts_with_ascii_case_insensitive(candidate, scheme)) {
+        scheme_length = scheme.size();
+        return pos;
+      }
     }
   }
   scheme_length = 0;
@@ -123,7 +120,8 @@ std::vector<fuckkeylogger::detected_url> fuckkeylogger::core::extract_urls(std::
     const std::string_view host = fuckkeylogger::detail::url_host(candidate);
     if (host.empty() || fuckkeylogger::detail::is_host_trusted(host) || !seen.insert(candidate).second) continue;
     detected_url detected { std::string(candidate), std::string(layer) };
-    if (scheme_length == std::string_view("https://").size()) urls.push_back(std::move(detected));
+    if (fuckkeylogger::detail::starts_with_ascii_case_insensitive(candidate, "https://")
+        || fuckkeylogger::detail::starts_with_ascii_case_insensitive(candidate, "wss://")) urls.push_back(std::move(detected));
     else http_urls.push_back(std::move(detected));
   }
   urls.reserve(urls.size() + http_urls.size());

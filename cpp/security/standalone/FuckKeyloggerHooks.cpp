@@ -531,7 +531,7 @@ bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_vie
   return blocked;
 }
 
-int lua_fkl_http_fn_wrapper(lua_State* L)
+bool inspect_lua_http_arguments(lua_State* L, int max_arguments)
 {
   int nargs = g_lua.gettop(L);
   int saved_top = nargs;
@@ -545,14 +545,18 @@ int lua_fkl_http_fn_wrapper(lua_State* L)
     }
   };
 
-  for (int idx = 1; idx <= std::min(nargs, 3); ++idx) {
+  for (int idx = 1; idx <= std::min(nargs, max_arguments); ++idx) {
     int t = g_lua.type(L, idx);
     if (t == LUA_TSTRING) {
       check_str(idx);
     } else if (t == LUA_TTABLE) {
       g_lua.getfield(L, idx, "url"); check_str(-1); g_lua.settop(L, saved_top);
       g_lua.getfield(L, idx, "uri"); check_str(-1); g_lua.settop(L, saved_top);
-      if (g_lua.rawgeti) { g_lua.rawgeti(L, idx, 1); check_str(-1); g_lua.settop(L, saved_top); }
+      if (g_lua.rawgeti) {
+        g_lua.rawgeti(L, idx, 1); check_str(-1); g_lua.settop(L, saved_top);
+        // Lua-cURL accepts CURLOPT_URL (10002) as a table key.
+        g_lua.rawgeti(L, idx, 10002); check_str(-1); g_lua.settop(L, saved_top);
+      }
       // LuaSocket also accepts a request table with host and path instead of url.
       get_table_field(L, idx, "host");
       if (g_lua.type(L, -1) == LUA_TSTRING) {
@@ -569,7 +573,13 @@ int lua_fkl_http_fn_wrapper(lua_State* L)
     }
   }
 
-  if (should_block) {
+  return should_block;
+}
+
+int lua_fkl_http_fn_wrapper_impl(lua_State* L, int max_arguments)
+{
+  const int nargs = g_lua.gettop(L);
+  if (inspect_lua_http_arguments(L, max_arguments)) {
     g_lua.pushnil(L);
     g_lua.pushstring(L, "This request was blocked by FuckKeylogger.");
     return 2;
@@ -588,6 +598,14 @@ int lua_fkl_http_fn_wrapper(lua_State* L)
     return 2;
   }
   return g_lua.gettop(L) - nargs;
+}
+
+
+int lua_fkl_http_fn_wrapper(lua_State* L) { return lua_fkl_http_fn_wrapper_impl(L, 3); }
+int lua_fkl_uri_check(lua_State* L)
+{
+  g_lua.pushboolean(L, inspect_lua_http_arguments(L, 1));
+  return 1;
 }
 
 bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, std::size_t len,
@@ -791,6 +809,82 @@ void wrap_http_module_table(lua_State* L, int tbl_idx,
   }
 }
 
+// Restrict these names to known modules; sockets also have connect and send methods.
+void wrap_lua_network_entry_points(lua_State* L, int table, std::string_view module)
+{
+  if (table < 0) table = g_lua.gettop(L) + table + 1;
+  const int top = g_lua.gettop(L);
+  auto patch = [&](int target, const char* name) {
+    const int field_top = g_lua.gettop(L);
+    get_table_field(L, target, name);
+    if (g_lua.type(L, -1) != LUA_TFUNCTION) { g_lua.settop(L, field_top); return; }
+    const int original = g_lua.gettop(L);
+
+    // Keep calls yieldable and avoid wrapping an already-loaded module twice.
+    std::vector<int> replacements;
+    {
+      std::lock_guard<std::mutex> lock(g_states_mutex);
+      const auto found = g_lua_field_bindings.find(L);
+      if (found != g_lua_field_bindings.end()) {
+        for (const auto& binding : found->second)
+          if (binding.key == name) replacements.push_back(binding.replacement_ref);
+      }
+    }
+    for (const int ref : replacements) {
+      g_lua.rawgeti(L, LUA_REGISTRYINDEX, ref);
+      const bool already_wrapped = g_lua.rawequal(L, original, -1);
+      g_lua.settop(L, original);
+      if (already_wrapped) { g_lua.settop(L, field_top); return; }
+    }
+
+    static constexpr char factory[] =
+        "return function(check, original) return function(...) "
+        "if check(...) then return nil, 'This request was blocked by FuckKeylogger.' end "
+        "return original(...) end end";
+    int status = LUA_ERRRUN;
+    {
+      const bool previous = g_in_lua_guard;
+      g_in_lua_guard = true;
+      if (g_lua.loadbufferx) status = g_lua.loadbufferx(L, factory, sizeof(factory) - 1, "=fkl_uri_wrapper", nullptr);
+      else if (g_lua.loadbuffer) status = g_lua.loadbuffer(L, factory, sizeof(factory) - 1, "=fkl_uri_wrapper");
+      g_in_lua_guard = previous;
+    }
+    if (status != LUA_OK || call_orig_pcall(L, 0, 1, 0) != LUA_OK) {
+      g_lua.settop(L, field_top);
+      fuckkeylogger::core::log_warn("Could not install Lua URL wrapper for %s.", name);
+      return;
+    }
+    g_lua.pushcclosure(L, lua_fkl_uri_check, 0);
+    g_lua.pushvalue(L, original);
+    if (call_orig_pcall(L, 2, 1, 0) != LUA_OK) {
+      g_lua.settop(L, field_top);
+      fuckkeylogger::core::log_warn("Could not create Lua URL wrapper for %s.", name);
+      return;
+    }
+    const int replacement = g_lua.gettop(L);
+    bind_lua_field(L, target, name, nullptr, [&] { g_lua.pushvalue(L, replacement); });
+    g_lua.settop(L, field_top);
+  };
+  if (module == "http.request") {
+    patch(table, "new_from_uri");
+    patch(table, "new_connect");
+    get_table_field(L, table, "methods");
+    if (g_lua.type(L, -1) == LUA_TTABLE) {
+      const int methods = g_lua.gettop(L);
+      patch(methods, "go");
+    }
+    g_lua.settop(L, top);
+  } else if (module == "http.websocket") {
+    patch(table, "new_from_uri");
+  } else if (module == "ws" || module == "luaws") {
+    patch(table, "connect");
+  } else if (module == "luajit-request") {
+    patch(table, "send");
+  } else if (module == "lcurl" || module == "lcurl.safe" || module == "curl" || module == "curl.safe") {
+    patch(table, "easy");
+  }
+}
+
 int lua_fkl_require_wrapper(lua_State* L)
 {
   int nargs = g_lua.gettop(L);
@@ -823,7 +917,8 @@ int lua_fkl_require_wrapper(lua_State* L)
     bool wrap = (mod.find("http") != std::string::npos || mod.find("requests") != std::string::npos
         || mod.find("ssl") != std::string::npos || mod.find("socket") != std::string::npos
         || mod.find("copas") != std::string::npos || mod.find("curl") != std::string::npos
-        || mod.find("fetch") != std::string::npos);
+        || mod.find("fetch") != std::string::npos || mod == "ws" || mod == "luaws"
+        || mod == "luajit-request");
     if (!wrap) {
       int saved = g_lua.gettop(L);
       g_lua.getfield(L, nargs + 1, "request");
@@ -837,6 +932,7 @@ int lua_fkl_require_wrapper(lua_State* L)
     if (wrap) {
       std::unordered_set<std::uintptr_t> visited;
       wrap_http_module_table(L, nargs + 1, visited, 0);
+      wrap_lua_network_entry_points(L, nargs + 1, mod);
       patch_socket_metatables(L);
     }
   }
@@ -1068,9 +1164,12 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
     get_table_field(L, -1, "loaded");
     if (g_lua.type(L, -1) == LUA_TTABLE) {
       std::unordered_set<std::uintptr_t> visited;
-      for (const char* mod : { "requests", "socket.http", "ssl.https", "copas", "copas.http", "http.request", "socket", "socket.core", "ssl", "ssl.core" }) {
+      for (const char* mod : { "requests", "socket.http", "ssl.https", "copas", "copas.http", "http.request", "http.websocket", "ws", "luaws", "luajit-request", "lcurl", "lcurl.safe", "cURL", "cURL.safe", "socket", "socket.core", "ssl", "ssl.core" }) {
         g_lua.getfield(L, -1, mod);
-        if (g_lua.type(L, -1) == LUA_TTABLE) wrap_http_module_table(L, -1, visited, 0);
+        if (g_lua.type(L, -1) == LUA_TTABLE) {
+          wrap_http_module_table(L, -1, visited, 0);
+          wrap_lua_network_entry_points(L, -1, fuckkeylogger::detail::to_lower_ascii(mod));
+        }
         g_lua.settop(L, saved_top + 2);
       }
     }
@@ -1800,6 +1899,7 @@ bool try_hook_luajit()
 template <std::size_t Slot>
 struct ssl_slots {
   static inline monethook::hook<int(void*, const void*, int)> o_write {};
+  static inline monethook::hook<int(void*, const void*, size_t, size_t*)> o_write_ex {};
   static inline monethook::hook<long(void*, int, long, void*)> o_ctrl {};
   static inline monethook::hook<int(void*, const char*)> o_sni {};
   static inline monethook::hook<void(void*)> o_free {};
@@ -1813,6 +1913,17 @@ struct ssl_slots {
       return -1;
     }
     return o_write(ssl, buf, num);
+  }
+  static int h_write_ex(void* ssl, const void* buf, size_t num, size_t* written)
+  {
+    if (num > 0 && fuckkeylogger::core::monitor_native_network()
+        && inspect_connection_http_buffer(reinterpret_cast<std::uintptr_t>(ssl), buf,
+            num, true, "runtime_tls", "SSL_write_ex")) {
+      if (written) *written = 0;
+      errno = EACCES;
+      return 0;
+    }
+    return o_write_ex(ssl, buf, num, written);
   }
   static long h_ctrl(void* ssl, int cmd, long larg, void* parg)
   {
@@ -1833,7 +1944,7 @@ struct ssl_slots {
   }
 };
 
-std::atomic<std::size_t> g_ssl_w_idx { 0 }, g_ssl_c_idx { 0 }, g_ssl_s_idx { 0 }, g_ssl_f_idx { 0 };
+std::atomic<std::size_t> g_ssl_w_idx { 0 }, g_ssl_w_ex_idx { 0 }, g_ssl_c_idx { 0 }, g_ssl_s_idx { 0 }, g_ssl_f_idx { 0 };
 std::mutex g_ssl_hook_mutex;
 
 monethook::hook<ssize_t(int, const void*, size_t, int)> o_send;
@@ -1941,6 +2052,13 @@ void try_monitor_native_network()
       fuckkeylogger::core::log_info("Installed SSL_write hook in '%s'", entry.c_str());
       return true;
     });
+    hook_slot(dlsym(h, "SSL_write_ex"), g_ssl_w_ex_idx, [&](auto tag, std::uintptr_t a) {
+      using S = decltype(tag);
+      S::o_write_ex = { a, S::h_write_ex };
+      if (!hook_succeeded(S::o_write_ex.apply())) return false;
+      fuckkeylogger::core::log_info("Installed SSL_write_ex hook in '%s'", entry.c_str());
+      return true;
+    });
     hook_slot(dlsym(h, "SSL_ctrl"), g_ssl_c_idx, [](auto tag, std::uintptr_t a) {
       using S = decltype(tag);
       S::o_ctrl = { a, S::h_ctrl };
@@ -1966,6 +2084,7 @@ bool restore_ssl_slot()
   using S = ssl_slots<Slot>;
   bool restored = true;
   restored = restore_hook(S::o_write) && restored;
+  restored = restore_hook(S::o_write_ex) && restored;
   restored = restore_hook(S::o_ctrl) && restored;
   restored = restore_hook(S::o_sni) && restored;
   restored = restore_hook(S::o_free) && restored;
