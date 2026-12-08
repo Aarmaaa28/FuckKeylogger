@@ -5,6 +5,8 @@
 
 #include "hook/monethook.h"
 #include "lua.h"
+#include "rapidjson/stringbuffer.h"
+#include "rapidjson/writer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -83,7 +85,6 @@ bool restore_hook(Hook& hook)
   return true;
 }
 
-// Resolve Lua at runtime so this library does not need a direct Lua dependency.
 struct lua_api_table {
   int (*loadx)(lua_State*, lua_Reader, void*, const char*, const char*) = nullptr;
   int (*load)(lua_State*, lua_Reader, void*, const char*) = nullptr;
@@ -95,6 +96,7 @@ struct lua_api_table {
   void (*settop)(lua_State*, int) = nullptr;
   int (*checkstack)(lua_State*, int) = nullptr;
   int (*type)(lua_State*, int) = nullptr;
+  int (*next)(lua_State*, int) = nullptr;
   int (*getstack)(lua_State*, int, lua_Debug*) = nullptr;
   int (*getinfo)(lua_State*, const char*, lua_Debug*) = nullptr;
   const char* (*tolstring)(lua_State*, int, size_t*) = nullptr;
@@ -453,7 +455,6 @@ std::string lua_context_label(lua_State* L)
       return found->second;
     }
   }
-  // Lua debug names can point to a wrapper module, so ask MonetLoader for the script itself first.
   std::string path = monetloader_script_path(L);
   if (!path.empty()) return path;
   std::string source = active_lua_source(L);
@@ -515,11 +516,12 @@ void flush_samp_chat_messages(lua_State* L)
   }
 }
 
-bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_view layer)
+bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_view layer, std::vector<fuckkeylogger::detected_url>* found = nullptr)
 {
   if (raw.empty() || !fuckkeylogger::core::is_enabled()) return false;
   auto urls = fuckkeylogger::core::extract_urls(raw, layer);
   if (urls.empty()) return false;
+  if (found) found->insert(found->end(), urls.begin(), urls.end());
   const std::string context = lua_context_label(L);
   bool blocked = false;
   for (const auto& url : urls) {
@@ -531,17 +533,170 @@ bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_vie
   return blocked;
 }
 
+using request_json = rapidjson::Writer<rapidjson::StringBuffer>;
+
+// Escape arbitrary bytes without losing the distinction between a byte escape and a literal backslash.
+std::string request_bytes(std::string_view value)
+{
+  const std::size_t size = value.size();
+  std::string result;
+  result.reserve(size);
+  constexpr char digits[] = "0123456789abcdef";
+  for (std::size_t i = 0; i < size; ++i) {
+    const auto ch = static_cast<unsigned char>(value[i]);
+    if (ch >= 0x20 && ch < 0x7f && ch != '\\') result.push_back(static_cast<char>(ch));
+    else {
+      result.append("\\x");
+      result.push_back(digits[ch >> 4]);
+      result.push_back(digits[ch & 15]);
+    }
+  }
+  return result;
+}
+
+struct request_capture_limits {
+  std::unordered_set<const void*> active_tables;
+  bool truncated = false;
+};
+
+void write_request_value(lua_State* L, int index, request_json& writer,
+    request_capture_limits& limits, unsigned depth)
+{
+  if (index < 0) index = g_lua.gettop(L) + index + 1;
+  const int type = g_lua.type(L, index);
+  if (type == LUA_TSTRING || type == LUA_TNUMBER) {
+    // lua_tolstring can replace a numeric key, invalidating the next lua_next call.
+    g_lua.pushvalue(L, index);
+    size_t len = 0;
+    const char* value = g_lua.tolstring(L, -1, &len);
+    const std::string encoded = value ? request_bytes(std::string_view(value, len)) : std::string();
+    g_lua.settop(L, g_lua.gettop(L) - 1);
+    writer.String(encoded.data(), static_cast<rapidjson::SizeType>(encoded.size()));
+  } else if (type == LUA_TBOOLEAN) {
+    writer.Bool(g_lua.toboolean(L, index) != 0);
+  } else if (type == LUA_TTABLE && depth < 64 && g_lua.next && g_lua.topointer &&
+      (!g_lua.checkstack || g_lua.checkstack(L, 4)) &&
+      limits.active_tables.insert(g_lua.topointer(L, index)).second) {
+    // Remove the table after traversal so shared tables can be recorded again.
+    const void* table = g_lua.topointer(L, index);
+    writer.StartArray();
+    g_lua.pushnil(L);
+    while (g_lua.next(L, index)) {
+      writer.StartObject();
+      writer.Key("key"); write_request_value(L, -2, writer, limits, depth + 1);
+      writer.Key("value"); write_request_value(L, -1, writer, limits, depth + 1);
+      writer.EndObject();
+      g_lua.settop(L, g_lua.gettop(L) - 1);
+    }
+    writer.EndArray();
+    limits.active_tables.erase(table);
+  } else {
+    // Calling a source function here would consume the request stream.
+    writer.String(type == LUA_TFUNCTION ? "[stream unavailable]" : "[unsupported value]");
+    if (type == LUA_TTABLE) limits.truncated = true;
+  }
+}
+
+void record_lua_request(lua_State* L, int nargs, int max_arguments,
+    const std::vector<fuckkeylogger::detected_url>& urls)
+{
+  if (!g_lua.next || (g_lua.checkstack && !g_lua.checkstack(L, 20))) return;
+  const int top = g_lua.gettop(L);
+  lua_stack_restore restore(L, top);
+  rapidjson::StringBuffer buffer;
+  request_json writer(buffer);
+  request_capture_limits limits;
+  writer.StartObject();
+  writer.Key("source"); writer.String("lua");
+  writer.Key("timestamp_unix"); writer.Int64(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+  writer.Key("urls"); writer.StartArray();
+  for (const auto& url : urls) {
+    const std::string encoded = request_bytes(url.url);
+    writer.String(encoded.data(), static_cast<rapidjson::SizeType>(encoded.size()));
+  }
+  writer.EndArray();
+  writer.Key("script");
+  const std::string context = request_bytes(lua_context_label(L));
+  writer.String(context.data(), static_cast<rapidjson::SizeType>(context.size()));
+  writer.Key("arguments"); writer.StartArray();
+  for (int idx = 1; idx <= std::min(nargs, max_arguments); ++idx) {
+    if (g_lua.type(L, idx) != LUA_TTABLE) continue;
+    writer.StartObject();
+    writer.Key("index"); writer.Int(idx);
+    for (const char* field : { "headers", "body", "data", "source" }) {
+      get_table_field(L, idx, field);
+      if (g_lua.type(L, -1) != LUA_TNIL) {
+        writer.Key(field);
+        write_request_value(L, -1, writer, limits, 0);
+      }
+      g_lua.settop(L, top);
+    }
+    writer.EndObject();
+  }
+  writer.EndArray();
+  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TSTRING && g_lua.type(L, 2) == LUA_TSTRING) {
+    size_t length = 0;
+    const char* url = g_lua.tolstring(L, 1, &length);
+    if (url && (fuckkeylogger::detail::starts_with_ascii_case_insensitive(std::string_view(url, length), "http://")
+        || fuckkeylogger::detail::starts_with_ascii_case_insensitive(std::string_view(url, length), "https://"))) {
+      writer.Key("body"); write_request_value(L, 2, writer, limits, 0);
+    }
+  }
+  writer.Key("truncated"); writer.Bool(limits.truncated);
+  writer.EndObject();
+  fuckkeylogger::core::record_request_details(std::string_view(buffer.GetString(), buffer.GetSize()));
+}
+
+void record_native_request(std::string_view payload, std::string_view layer,
+    const std::vector<fuckkeylogger::detected_url>& urls, std::string_view context)
+{
+  rapidjson::StringBuffer buffer;
+  request_json writer(buffer);
+  bool truncated = false;
+  const std::size_t crlf = payload.find("\r\n\r\n");
+  const std::size_t lf = payload.find("\n\n");
+  const bool use_crlf = crlf != std::string_view::npos && (lf == std::string_view::npos || crlf <= lf);
+  const std::size_t end = use_crlf ? crlf : lf;
+  if (end == std::string_view::npos) return;
+  const std::size_t body_start = end + (use_crlf ? 4 : 2);
+  writer.StartObject();
+  writer.Key("source"); writer.String(layer.data(), static_cast<rapidjson::SizeType>(layer.size()));
+  writer.Key("timestamp_unix"); writer.Int64(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+  writer.Key("context");
+  const std::string encoded_context = request_bytes(context);
+  writer.String(encoded_context.data(), static_cast<rapidjson::SizeType>(encoded_context.size()));
+  writer.Key("urls"); writer.StartArray();
+  for (const auto& url : urls) {
+    const std::string encoded = request_bytes(url.url);
+    writer.String(encoded.data(), static_cast<rapidjson::SizeType>(encoded.size()));
+  }
+  writer.EndArray();
+  writer.Key("headers");
+  const std::string headers = request_bytes(payload.substr(0, end));
+  writer.String(headers.data(), static_cast<rapidjson::SizeType>(headers.size()));
+  writer.Key("body_available_in_capture"); writer.Bool(body_start < payload.size());
+  if (body_start < payload.size()) {
+    writer.Key("body_fragment");
+    const std::string body = request_bytes(payload.substr(body_start));
+    writer.String(body.data(), static_cast<rapidjson::SizeType>(body.size()));
+  }
+  writer.Key("truncated"); writer.Bool(truncated);
+  writer.EndObject();
+  fuckkeylogger::core::record_request_details(std::string_view(buffer.GetString(), buffer.GetSize()));
+}
+
 bool inspect_lua_http_arguments(lua_State* L, int max_arguments)
 {
   int nargs = g_lua.gettop(L);
   int saved_top = nargs;
   bool should_block = false;
+  std::vector<fuckkeylogger::detected_url> detected;
 
   auto check_str = [&](int idx) {
     if (g_lua.type(L, idx) == LUA_TSTRING) {
       size_t len = 0;
       const char* s = g_lua.tolstring(L, idx, &len);
-      if (s && len > 0 && inspect_and_handle_urls(L, std::string_view(s, len), "lua_http")) should_block = true;
+      if (s && len > 0 && inspect_and_handle_urls(L, std::string_view(s, len), "lua_http", &detected)) should_block = true;
     }
   };
 
@@ -554,10 +709,8 @@ bool inspect_lua_http_arguments(lua_State* L, int max_arguments)
       g_lua.getfield(L, idx, "uri"); check_str(-1); g_lua.settop(L, saved_top);
       if (g_lua.rawgeti) {
         g_lua.rawgeti(L, idx, 1); check_str(-1); g_lua.settop(L, saved_top);
-        // Lua-cURL accepts CURLOPT_URL (10002) as a table key.
         g_lua.rawgeti(L, idx, 10002); check_str(-1); g_lua.settop(L, saved_top);
       }
-      // LuaSocket also accepts a request table with host and path instead of url.
       get_table_field(L, idx, "host");
       if (g_lua.type(L, -1) == LUA_TSTRING) {
         size_t host_len = 0;
@@ -566,13 +719,14 @@ bool inspect_lua_http_arguments(lua_State* L, int max_arguments)
           std::string endpoint = "http://";
           endpoint.append(host, host_len);
           endpoint.push_back('/');
-          if (inspect_and_handle_urls(L, endpoint, "lua_http")) should_block = true;
+          if (inspect_and_handle_urls(L, endpoint, "lua_http", &detected)) should_block = true;
         }
       }
       g_lua.settop(L, saved_top);
     }
   }
 
+  if (!detected.empty()) record_lua_request(L, nargs, max_arguments, detected);
   return should_block;
 }
 
@@ -608,8 +762,15 @@ int lua_fkl_uri_check(lua_State* L)
   return 1;
 }
 
+struct request_origin {
+  bool is_tls;
+  std::string_view layer;
+  std::string_view context;
+  lua_State* lua = nullptr;
+};
+
 bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, std::size_t len,
-    bool is_tls, std::string_view layer, std::string_view context, lua_State* context_state = nullptr)
+    const request_origin& origin)
 {
   if (!buf || len == 0 || !fuckkeylogger::core::is_enabled()) return false;
   try {
@@ -617,12 +778,12 @@ bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, st
     auto capture = fuckkeylogger::hooks::detail::capture_http_request(conn_key, buf, len);
     if (!capture) return false;
     auto urls = fuckkeylogger::core::analyze_http_payload(
-        capture->payload, capture->host, is_tls, layer);
+        capture->payload, capture->host, origin.is_tls, origin.layer);
     if (urls.empty()) return false;
-    if (context_state) {
-      std::string lua_context = lua_context_label(context_state);
-      if (!lua_context.empty()) context = lua_context;
-    }
+    // Keep the owned string alive while the context view is used below.
+    const std::string lua_context = origin.lua ? lua_context_label(origin.lua) : std::string();
+    const std::string_view context = lua_context.empty() ? origin.context : std::string_view(lua_context);
+    record_native_request(capture->payload, origin.layer, urls, context);
     bool blocked = false;
     for (const auto& url : urls) {
       const bool block = fuckkeylogger::core::should_block_url(url);
@@ -690,7 +851,7 @@ int lua_fkl_socket_send_wrapper_impl(lua_State* L)
     size_t len = 0;
     const char* data = g_lua.tolstring(L, 2, &len);
     if (data && inspect_connection_http_buffer(lua_object_key(L, 1), data, len,
-        IsTls, "lua_sock_send", {}, L)) {
+        { IsTls, "lua_sock_send", {}, L })) {
       g_lua.pushnil(L);
       g_lua.pushstring(L, "This request was blocked by FuckKeylogger.");
       return 2;
@@ -809,7 +970,6 @@ void wrap_http_module_table(lua_State* L, int tbl_idx,
   }
 }
 
-// Restrict these names to known modules; sockets also have connect and send methods.
 void wrap_lua_network_entry_points(lua_State* L, int table, std::string_view module)
 {
   if (table < 0) table = g_lua.gettop(L) + table + 1;
@@ -820,7 +980,6 @@ void wrap_lua_network_entry_points(lua_State* L, int table, std::string_view mod
     if (g_lua.type(L, -1) != LUA_TFUNCTION) { g_lua.settop(L, field_top); return; }
     const int original = g_lua.gettop(L);
 
-    // Keep calls yieldable and avoid wrapping an already-loaded module twice.
     std::vector<int> replacements;
     {
       std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -837,6 +996,7 @@ void wrap_lua_network_entry_points(lua_State* L, int table, std::string_view mod
       if (already_wrapped) { g_lua.settop(L, field_top); return; }
     }
 
+    // A Lua wrapper lets the original function yield across coroutine boundaries.
     static constexpr char factory[] =
         "return function(check, original) return function(...) "
         "if check(...) then return nil, 'This request was blocked by FuckKeylogger.' end "
@@ -899,7 +1059,6 @@ int lua_fkl_require_wrapper(lua_State* L)
   for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
   if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
     if (g_lua.error) {
-      // Lua errors long-jump, so release the string before leaving C++.
       std::string().swap(mod);
       return g_lua.error(L);
     }
@@ -1388,8 +1547,7 @@ class native_unload_guard {
   bool previous_;
 };
 
-// MonetLoaderOSS does not export a native unload API. Use only the trusted
-// companion state on its main thread; the watcher must never call Lua.
+// MonetLoader script operations belong to the companion state and its owning thread.
 bool can_process_native_unloads(lua_State* L)
 {
   if (!L || g_in_native_unload || g_in_lua_guard || g_lua_execution_depth != 0) return false;
@@ -1795,6 +1953,7 @@ bool try_hook_luajit()
       g_lua.settop = reinterpret_cast<decltype(g_lua.settop)>(dlsym(h, "lua_settop"));
       g_lua.checkstack = reinterpret_cast<decltype(g_lua.checkstack)>(dlsym(h, "lua_checkstack"));
       g_lua.type = reinterpret_cast<decltype(g_lua.type)>(dlsym(h, "lua_type"));
+      g_lua.next = reinterpret_cast<decltype(g_lua.next)>(dlsym(h, "lua_next"));
       g_lua.getstack = reinterpret_cast<decltype(g_lua.getstack)>(dlsym(h, "lua_getstack"));
       g_lua.getinfo = reinterpret_cast<decltype(g_lua.getinfo)>(dlsym(h, "lua_getinfo"));
       g_lua.tolstring = reinterpret_cast<decltype(g_lua.tolstring)>(dlsym(h, "lua_tolstring"));
@@ -1894,7 +2053,6 @@ bool try_hook_luajit()
   return false;
 }
 
-// Check native HTTP traffic, including plaintext requests before TLS encryption.
 
 template <std::size_t Slot>
 struct ssl_slots {
@@ -1908,7 +2066,7 @@ struct ssl_slots {
   {
     if (num > 0 && fuckkeylogger::core::monitor_native_network()
         && inspect_connection_http_buffer(reinterpret_cast<std::uintptr_t>(ssl), buf,
-            static_cast<std::size_t>(num), true, "runtime_tls", "SSL_write")) {
+            static_cast<std::size_t>(num), { true, "runtime_tls", "SSL_write" })) {
       errno = EACCES;
       return -1;
     }
@@ -1918,7 +2076,8 @@ struct ssl_slots {
   {
     if (num > 0 && fuckkeylogger::core::monitor_native_network()
         && inspect_connection_http_buffer(reinterpret_cast<std::uintptr_t>(ssl), buf,
-            num, true, "runtime_tls", "SSL_write_ex")) {
+            num, { true, "runtime_tls", "SSL_write_ex" })) {
+      // The hook cannot set OpenSSL's internal error state for SSL_get_error.
       if (written) *written = 0;
       errno = EACCES;
       return 0;
@@ -1952,7 +2111,7 @@ ssize_t h_send(int fd, const void* buf, size_t len, int flags)
 {
   std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
   if (fuckkeylogger::core::monitor_native_network()
-      && inspect_connection_http_buffer(key, buf, len, false, "runtime_http", "send")) {
+      && inspect_connection_http_buffer(key, buf, len, { false, "runtime_http", "send" })) {
     errno = EACCES;
     return -1;
   }
@@ -1964,7 +2123,7 @@ ssize_t h_sendto(int fd, const void* buf, size_t len, int flags, const struct so
 {
   std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
   if (fuckkeylogger::core::monitor_native_network()
-      && inspect_connection_http_buffer(key, buf, len, false, "runtime_http", "sendto")) {
+      && inspect_connection_http_buffer(key, buf, len, { false, "runtime_http", "sendto" })) {
     errno = EACCES;
     return -1;
   }
@@ -2186,7 +2345,7 @@ void watcher_loop()
   }
 }
 
-} // namespace
+}
 
 void fuckkeylogger::hooks::start_watcher()
 {

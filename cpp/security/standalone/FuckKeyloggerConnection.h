@@ -22,4 +22,4 @@ void clear_all_connection_state();
 std::optional<http_capture> capture_http_request(
     std::uintptr_t key, const void* data, std::size_t size);
 
-} // namespace fuckkeylogger::hooks::detail
+}

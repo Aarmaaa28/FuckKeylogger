@@ -60,7 +60,7 @@ std::size_t find_url_scheme(std::string_view text, std::size_t start, std::size_
   return std::string_view::npos;
 }
 
-} // namespace
+}
 
 namespace fuckkeylogger::detail {
 
@@ -84,7 +84,7 @@ std::string_view url_host(std::string_view url) noexcept
   return authority.substr(0, authority.find(':'));
 }
 
-} // namespace fuckkeylogger::detail
+}
 
 std::vector<fuckkeylogger::detected_url> fuckkeylogger::core::extract_urls(std::string_view text, std::string_view layer)
 {
@@ -378,8 +378,7 @@ std::vector<fuckkeylogger::detected_url> fuckkeylogger::core::analyze_http_paylo
       }
     }
 
-    // CONNECT starts a tunnel. Move on only when we know where the body ends;
-    // otherwise we could mistake body data for another request.
+    // A tunnel or ambiguous body boundary must not be parsed as another HTTP request.
     if (fuckkeylogger::detail::ascii_case_insensitive_equal(method, "CONNECT") || !complete_headers
         || !valid_headers || !valid_body_framing || (has_transfer_encoding && has_content_length)) break;
     if (has_transfer_encoding) {

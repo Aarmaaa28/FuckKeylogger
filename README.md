@@ -50,6 +50,16 @@ Settings are saved atomically to `FuckKeylogger.json`; logs are written to `Fuck
 
 Domains are normalized and validated; `*.example.com` is treated as `example.com`. Use an empty list to trust no domains. Legacy keys `scan_suspicious_scripts`, `automatically_unload_detected_scripts`, `block_detected_urls`, and `hook_native_net` are still read, but settings are saved under the current names.
 
+## Request logs
+
+When a monitored call contains a detected URL, available request details are appended to `FuckKeylogger-requests.log` beside the normal log, including for requests blocked at the interception point. Headers are shown on separate lines and JSON bodies are indented automatically. For readability, control bytes other than newlines and tabs are omitted and non-breaking spaces are displayed as ordinary spaces. This display is not byte-for-byte evidence; line breaks and other text in a request can resemble log fields. The original captured data is also saved to `FuckKeylogger-requests.jsonl`, one JSON record per line, with `\xHH` byte escapes for backslashes, control and non-ASCII bytes.
+
+Both files contain **unredacted** data: passwords, authorization tokens, cookies and personal information may be recorded. Protect and delete them as sensitive data. New files are created with mode `0600` where supported; existing file permissions are not changed. Captures have no automatic retention or rotation and may consume substantial storage and memory. Captures may be duplicated when a request passes through multiple hooks.
+
+Lua strings and table entry counts have no configured capture-size limit. Cyclic tables, tables nested beyond 64 levels, and tables that cannot be inspected safely are marked as unsupported and set `truncated` to true. Other unsupported values and streaming functions are marked rather than executed.
+
+Lua captures inspect visible `headers`, `body`, `data` and `source` fields and the LuaSocket `request(url, body)` form. They do not necessarily represent the final wire request: clients can add headers or encode data later, and streamed bodies cannot be read in advance without consuming them. Native HTTP/1 captures contain the request header and any body fragment already in the buffered data; later writes are not captured, and the existing native buffer is limited to 16 KiB. Native interception does not cover every protocol or network implementation listed below. Absence of a body fragment does not mean the request has no body. No response data is captured.
+
 ## Coverage and limitations
 
 - Detection is based on literal `http://`, `https://`, `ws://`, and `wss://` URLs; bytecode is not decoded and encrypted or obfuscated strings are not recovered. Startup scans read at most 1 MiB per file unless a trusted-script hash is needed.
@@ -58,6 +68,12 @@ Domains are normalized and validated; `*.example.com` is treated as `example.com
 - Lua wrappers require a guarded state and may miss functions cached before installation, later replacement of wrapped functions, and independent worker states such as effil. Native hooks may still observe some of that traffic.
 - Native TLS inspection requires an exported symbol that can be hooked. Traffic may be sent before a newly loaded library is discovered. HTTP/2, HTTP/3, mbedTLS, and hidden or statically linked TLS implementations are not covered by these TLS hooks. Other network paths and runtime-constructed URLs can be missed.
 - Native calls do not reliably identify the originating Lua script, so automatic unloading may not be possible. A blocked `SSL_write_ex` returns `0` with `errno` set to `EACCES`; the TLS library's `SSL_get_error` state is not synthesized.
+
+## C API
+
+The combined artifact includes `FuckKeyloggerAPI.h`. `FuckKeylogger_GetAPI()` returns the version 4 interface with settings, counters, config reload, buffer inspection, and accessors for the last detected URL and pending unload requests. Check `struct_size` and `api_version` before using the interface.
+
+`inspect_lua_buffer` returns `1` for a flagged buffer, `0` for a clean one, and `-1` on failure. The unload and URL accessors return `1` when a value is available, `0` when there is none, and `-1` if the output buffer is too small or the call fails. A pending unload request stays queued when the buffer is too small. The native dispatcher handles automatic unloads; the accessor remains available for compatibility.
 
 ## Build
 
@@ -75,4 +91,4 @@ cmake --build build-arm64 --target FuckKeylogger --parallel 2
 
 For 32-bit devices, use `-DANDROID_ABI=armeabi-v7a`. Release builds enable stack protection, fortified libc calls, full RELRO, a non-executable stack, hidden symbols, and section garbage collection. ARM64 output is aligned for 16 KiB pages. Hook trampolines are made executable only after they have been populated.
 
-The shared library does not link LuaJIT, MonetLoader, or an external crypto library as a `DT_NEEDED` dependency. The C API remains version 4; its unload-request accessor is retained for compatibility, while the bundled native dispatcher handles automatic unloading. Calls return `-1` rather than truncate an undersized unload-path or detected-URL buffer; a rejected unload request remains queued.
+The shared library does not link LuaJIT, MonetLoader, or an external crypto library as a `DT_NEEDED` dependency. The AML interface declaration must keep its virtual method order to match the loader ABI.

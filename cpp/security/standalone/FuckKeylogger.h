@@ -81,18 +81,19 @@ inspection_result inspect_file(const std::filesystem::path& path);
 void scan_disk_scripts();
 
 void record_detected_url(const detected_url& url, std::string_view context, bool blocked);
+void record_request_details(std::string_view json);
 std::uint64_t blocked_count();
 std::uint64_t scanned_scripts_count();
 std::uint64_t flagged_scripts_count();
 std::uint64_t detected_urls_count();
 std::string last_detected_url();
 
-} // namespace core
+}
 
 namespace hooks {
 
 void start_watcher();
 void stop_watcher();
 
-} // namespace hooks
-} // namespace fuckkeylogger
+}
+}

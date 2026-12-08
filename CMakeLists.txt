@@ -7,14 +7,12 @@ set(CMAKE_CXX_SCAN_FOR_MODULES 0)
 
 project(FuckKeylogger VERSION 1.0.0)
 
-# Keep size flags on dependencies and stricter warnings on FuckKeylogger itself.
 add_compile_options(
     -ffunction-sections
     -fdata-sections
     -ffile-prefix-map=${CMAKE_SOURCE_DIR}=.
 )
 
-# select the inline-hook backend that matches the target abi.
 set(FUCKKEYLOGGER_HOOK_BACKEND_SOURCES)
 if(ANDROID_ABI STREQUAL "armeabi-v7a")
     list(APPEND FUCKKEYLOGGER_HOOK_BACKEND_SOURCES

@@ -85,7 +85,7 @@ void stop_once()
   g_started = false;
 }
 
-} // namespace
+}
 
 extern "C" {
 

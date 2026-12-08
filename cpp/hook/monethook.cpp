@@ -118,9 +118,9 @@ void monethook::library_map::snapshot()
     if (end_address.empty() || end_address.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos) continue;
 
     const std::string_view permissions = token();
-    (void)token(); // File offset.
+    (void)token();
     const std::string_view device = token();
-    (void)token(); // Inode number.
+    (void)token();
     if (permissions.size() != 4 || device.find(':') == std::string_view::npos) continue;
     skip_ows();
     if (!rest.empty()) {

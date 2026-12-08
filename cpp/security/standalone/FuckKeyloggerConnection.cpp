@@ -22,6 +22,7 @@ struct connection_state {
 
 std::mutex g_connections_mutex;
 std::unordered_map<std::uintptr_t, connection_state> g_connections;
+// Counts non-empty pending buffers, not connections. All changes hold g_connections_mutex.
 std::size_t g_pending_count = 0;
 
 bool has_complete_headers(std::string_view payload)
@@ -76,7 +77,7 @@ bool make_pending_room_locked()
   return false;
 }
 
-} // namespace
+}
 
 namespace fuckkeylogger::hooks::detail {
 
@@ -131,6 +132,7 @@ std::optional<http_capture> capture_http_request(
   const bool starts_request = fuckkeylogger::core::is_http_request_line_candidate(input);
 
   std::lock_guard<std::mutex> lock(g_connections_mutex);
+  // Without a connection key, fragments cannot be associated with later writes.
   if (key == 0) {
     if (!starts_request || !has_complete_headers(input)) return std::nullopt;
     return http_capture { std::string(input), {} };
@@ -162,6 +164,7 @@ std::optional<http_capture> capture_http_request(
       clear_pending_locked(state);
       return std::nullopt;
     }
+    // The caller can only block the current write; earlier fragments have already left.
     capture.payload = take_pending_locked(state);
     if (!has_complete_headers(capture.payload)) {
       set_pending_locked(state, std::move(capture.payload));
@@ -180,4 +183,4 @@ std::optional<http_capture> capture_http_request(
   return capture;
 }
 
-} // namespace fuckkeylogger::hooks::detail
+}

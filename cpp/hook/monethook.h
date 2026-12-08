@@ -124,4 +124,4 @@ class hook<R(Args...)> {
   func_ptr trampoline_;
 };
 
-} // namespace monethook
+}

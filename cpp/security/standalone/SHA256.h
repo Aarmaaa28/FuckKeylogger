@@ -5,7 +5,6 @@
 
 namespace fuckkeylogger {
 
-// We only need SHA-256, so keeping this small avoids another library dependency.
 class SHA256 {
  public:
   SHA256() noexcept;
@@ -22,4 +21,4 @@ class SHA256 {
   std::size_t buffered_ { 0 };
 };
 
-} // namespace fuckkeylogger
+}

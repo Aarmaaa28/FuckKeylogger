@@ -97,8 +97,7 @@ function main()
     pcall(sampAddChatMessage, chat_prefix .. 'The settings window is unavailable. Current settings are still applied.', 0xF1C40F)
   end
 
-  -- Keep this trusted Lua state alive. The native mod performs automatic unloads
-  -- on MonetLoader's main thread when this state yields.
+  -- The native dispatcher needs this trusted state to yield on the main thread.
   while true do
     wait(250)
   end

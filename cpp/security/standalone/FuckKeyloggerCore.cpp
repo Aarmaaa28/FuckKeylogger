@@ -106,7 +106,6 @@ std::string script_name_from_context(std::string_view context)
   std::string path(context);
   std::replace(path.begin(), path.end(), '\\', '/');
   std::string name = std::filesystem::path(path).filename().string();
-  // Lua chunk labels such as "[C]" are not script files.
   if (!name.empty() && (name.front() == '<'
       || (name.front() == '[' && name.back() == ']'))) name.clear();
   return name;
@@ -427,7 +426,7 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
   }
 }
 
-} // namespace
+}
 
 namespace fuckkeylogger::detail {
 
@@ -450,7 +449,7 @@ bool is_url_trusted(std::string_view url)
   return is_host_trusted(url_host(url));
 }
 
-} // namespace fuckkeylogger::detail
+}
 
 void fuckkeylogger::core::set_aml_paths(const std::string& data_path, const std::string& data_root_path, const std::string& config_path)
 {
@@ -817,7 +816,7 @@ bool has_hash_trust_entry()
   return false;
 }
 
-} // namespace
+}
 
 std::string fuckkeylogger::core::compute_sha256_bytes(const void* data, std::size_t len)
 {
@@ -940,7 +939,7 @@ fuckkeylogger::inspection_result inspect_source(const char* data, std::size_t le
   return result;
 }
 
-} // namespace
+}
 
 fuckkeylogger::inspection_result fuckkeylogger::core::inspect_buffer(
     const char* data, std::size_t len, std::string_view label)
@@ -983,7 +982,7 @@ void fuckkeylogger::core::scan_disk_scripts()
   std::error_code ec;
   std::size_t total = 0;
   std::size_t flagged = 0;
-  // /sdcard and /storage/emulated/0 often point to the same directories.
+  // Android storage aliases can expose the same directory under multiple paths.
   std::unordered_set<std::string> scanned_directories;
   std::unordered_set<std::string> scanned_files;
   for (const auto& root : g_storage_roots) {
@@ -1025,6 +1024,123 @@ void fuckkeylogger::core::scan_disk_scripts()
         : "Startup scan finished. Scripts checked: " + std::to_string(total) + "; flagged: " + std::to_string(flagged) + ".";
     samp_add_chat_message(summary, flagged == 0 ? kSampChatSuccessColor : kSampChatWarningColor);
   }
+}
+
+namespace {
+
+// This is a lossy view; the JSONL capture retains the original bytes.
+std::string request_display_text(std::string_view encoded)
+{
+  std::string result;
+  const auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  for (std::size_t i = 0; i < encoded.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(encoded[i]);
+    if (c == '\\' && i + 3 < encoded.size() && encoded[i + 1] == 'x') {
+      const int hi = hex(encoded[i + 2]), lo = hex(encoded[i + 3]);
+      if (hi >= 0 && lo >= 0) {
+        c = static_cast<unsigned char>((hi << 4) | lo);
+        i += 3;
+      }
+    }
+    if (c == '\r') {
+      if (i + 4 < encoded.size() && encoded.substr(i + 1, 4) == "\\x0a") continue;
+      result.push_back('\n');
+    } else if (c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7f)) {
+      result.push_back(static_cast<char>(c));
+    }
+  }
+  for (std::size_t pos = 0; (pos = result.find("\xc2\xa0", pos)) != std::string::npos; ++pos)
+    result.replace(pos, 2, " ");
+  return result;
+}
+
+void format_request_value(const rapidjson::Value& value, std::string& out, unsigned indent,
+    std::string_view name = {})
+{
+  const std::string pad(indent, ' ');
+  if (!name.empty()) { out += pad; out.append(name); out += ": "; }
+  if (value.IsObject()) {
+    if (!name.empty()) out += "\n";
+    for (auto it = value.MemberBegin(); it != value.MemberEnd(); ++it)
+      format_request_value(it->value, out, indent + (name.empty() ? 0 : 2),
+          std::string_view(it->name.GetString(), it->name.GetStringLength()));
+  } else if (value.IsArray()) {
+    if (!name.empty()) out += "\n";
+    for (const auto& item : value.GetArray()) {
+      if (item.IsObject() && item.HasMember("key") && item.HasMember("value") && item["key"].IsString()) {
+        const auto& key = item["key"];
+        const std::string label = request_display_text(std::string_view(key.GetString(), key.GetStringLength()));
+        format_request_value(item["value"], out, indent + 2, label);
+      } else {
+        if (item.IsObject()) out += std::string(indent + 2, ' ') + "-\n";
+        format_request_value(item, out, indent + 2);
+      }
+    }
+  } else if (value.IsString()) {
+    std::string text = request_display_text(std::string_view(value.GetString(), value.GetStringLength()));
+    if (name == "body" || name == "data" || name == "body_fragment") {
+      rapidjson::Document body;
+      body.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(), text.size());
+      if (!body.HasParseError() && (body.IsObject() || body.IsArray())) {
+        rapidjson::StringBuffer buffer;
+        rapidjson::PrettyWriter<rapidjson::StringBuffer> pretty(buffer);
+        body.Accept(pretty);
+        text.assign(buffer.GetString(), buffer.GetSize());
+      }
+    }
+    if (name.empty()) out += pad + "- ";
+    out += text;
+    out += "\n";
+  } else {
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    value.Accept(writer);
+    out.append(buffer.GetString(), buffer.GetSize());
+    out += "\n";
+  }
+}
+
+void append_request_file(const std::filesystem::path& path, std::string_view text)
+{
+  // Request logs can contain credentials. Do not follow a symlink when opening them.
+  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) return;
+  struct stat st {};
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+      const ssize_t count = write(fd, text.data() + pos, text.size() - pos);
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) break;
+      pos += static_cast<std::size_t>(count);
+    }
+  }
+  close(fd);
+}
+
+}
+
+void fuckkeylogger::core::record_request_details(std::string_view json)
+{
+  if (json.empty()) return;
+  std::lock_guard<std::mutex> lock(g_log_mutex);
+  if (g_log_path.empty()) return;
+  const auto directory = g_log_path.parent_path();
+  std::string raw(json);
+  raw.push_back('\n');
+  append_request_file(directory / "FuckKeylogger-requests.jsonl", raw);
+
+  rapidjson::Document document;
+  document.Parse(json.data(), json.size());
+  if (document.HasParseError()) return;
+  std::string display = "=== Request ===\n";
+  format_request_value(document, display, 0);
+  display += "\n";
+  append_request_file(directory / "FuckKeylogger-requests.log", display);
 }
 
 void fuckkeylogger::core::record_detected_url(const detected_url& url, std::string_view context, bool blocked)

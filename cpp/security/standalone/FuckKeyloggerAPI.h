@@ -23,11 +23,11 @@ typedef struct FuckKeyloggerAPI {
   uint64_t (*get_detected_urls_count)(void);
 
   void (*reload_config)(void);
-  // Returns 1 for a flagged script, 0 for a clean one, or -1 if inspection fails.
+  // Returns 1 when flagged, 0 when clean, and -1 on failure.
   int (*inspect_lua_buffer)(const char* source, size_t len, char* reason_out, size_t reason_cap);
-  // Returns 1 with a path, 0 when the queue is empty, or -1 if the buffer is too small.
+  // Returns 1 for a value, 0 when empty, or -1 on failure or insufficient space.
+  // An unload request remains queued if the path buffer is too small.
   int (*take_script_unload_request)(char* path_out, size_t path_cap);
-  // Returns 1 with a URL, 0 when none was recorded, or -1 if the buffer is too small.
   int (*get_last_detected_url)(char* url_out, size_t url_cap);
 } FuckKeyloggerAPI;
 

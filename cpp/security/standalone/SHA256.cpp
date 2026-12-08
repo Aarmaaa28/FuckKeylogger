@@ -45,7 +45,7 @@ void store_be32(uint8_t* bytes, uint32_t value) noexcept
   bytes[3] = static_cast<uint8_t>(value);
 }
 
-} // namespace
+}
 
 SHA256::SHA256() noexcept
 {
@@ -159,4 +159,4 @@ void SHA256::finish(uint8_t digest[32]) noexcept
   for (std::size_t i = 0; i < 8; ++i) store_be32(digest + i * 4, state_[i]);
 }
 
-} // namespace fuckkeylogger
+}

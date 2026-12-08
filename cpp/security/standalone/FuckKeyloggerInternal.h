@@ -57,4 +57,4 @@ std::string_view url_host(std::string_view url) noexcept;
 bool is_host_trusted(std::string_view host);
 bool is_url_trusted(std::string_view url);
 
-} // namespace fuckkeylogger::detail
+}

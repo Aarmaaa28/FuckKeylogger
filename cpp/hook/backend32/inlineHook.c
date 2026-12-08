@@ -24,7 +24,6 @@ Created: 2015-11-30
 #include "relocate.h"
 #include "inlineHook.h"
 
-#include "../backend_flags.h"
 
 static size_t inlineHookPageSize(void)
 {

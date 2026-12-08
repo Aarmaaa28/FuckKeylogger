@@ -9,7 +9,7 @@ namespace fuckkeylogger::detail {
 
 inline constexpr std::size_t kMaxLuaReaderBytes = 16u * 1024u * 1024u;
 
-// Read the stream once so we can inspect it and then compile those same bytes.
+// Inspect the same bytes later passed to Lua; a reader may not be replayable.
 inline bool drain_lua_reader(lua_State* state, lua_Reader reader, void* data, std::string& output) noexcept
 {
   constexpr std::size_t max_consecutive_empty_chunks = 64;
@@ -61,4 +61,4 @@ inline const char* memory_lua_reader(lua_State*, void* user_data, std::size_t* s
   return context->data;
 }
 
-} // namespace fuckkeylogger::detail
+}

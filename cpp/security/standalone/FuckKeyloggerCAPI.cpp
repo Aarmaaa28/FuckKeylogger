@@ -97,6 +97,6 @@ const FuckKeyloggerAPI g_api {
   api_get_last_detected_url
 };
 
-} // namespace
+}
 
 extern "C" FKL_EXPORT const FuckKeyloggerAPI* FuckKeylogger_GetAPI(void) { return &g_api; }
