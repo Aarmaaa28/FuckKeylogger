@@ -563,12 +563,14 @@ bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_vie
   if (found) found->insert(found->end(), urls.begin(), urls.end());
   const std::string context = lua_context_label(L);
   bool blocked = false;
+  bool untrusted = false;
   for (const auto& url : urls) {
+    untrusted = untrusted || !fuckkeylogger::detail::is_url_trusted(url.url);
     const bool block = fuckkeylogger::core::should_block_url(url);
     fuckkeylogger::core::record_detected_url(url, context, block);
     blocked = blocked || block;
   }
-  fuckkeylogger::core::request_script_unload(context);
+  if (untrusted) fuckkeylogger::core::request_script_unload(context);
   return blocked;
 }
 
@@ -824,12 +826,14 @@ bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, st
     const std::string_view context = lua_context.empty() ? origin.context : std::string_view(lua_context);
     record_native_request(capture->payload, origin.layer, urls, context);
     bool blocked = false;
+    bool untrusted = false;
     for (const auto& url : urls) {
+      untrusted = untrusted || !fuckkeylogger::detail::is_url_trusted(url.url);
       const bool block = fuckkeylogger::core::should_block_url(url);
       fuckkeylogger::core::record_detected_url(url, context, block);
       blocked = blocked || block;
     }
-    if (!context.empty()) fuckkeylogger::core::request_script_unload(context);
+    if (untrusted && !context.empty()) fuckkeylogger::core::request_script_unload(context);
     if (blocked) fuckkeylogger::hooks::detail::block_connection(conn_key);
     return blocked;
   } catch (...) {
@@ -1189,19 +1193,6 @@ int lua_fkl_api_set_enabled(lua_State* L)
   return 0;
 }
 
-int lua_fkl_api_scan_scripts(lua_State* L)
-{
-  g_lua.pushboolean(L, fuckkeylogger::core::scan_scripts());
-  return 1;
-}
-
-int lua_fkl_api_set_scan_scripts(lua_State* L)
-{
-  if (is_companion_script(L) && g_lua.gettop(L) > 0)
-    fuckkeylogger::core::set_scan_scripts(g_lua.toboolean(L, 1) != 0);
-  return 0;
-}
-
 int lua_fkl_api_auto_unload(lua_State* L)
 {
   g_lua.pushboolean(L, fuckkeylogger::core::auto_unload());
@@ -1291,11 +1282,9 @@ bool install_lua_api(lua_State* L)
     g_lua.createtable(L, 0, 16);
   }
   const int table = g_lua.gettop(L);
-  bind_lua_field(L, table, "version", nullptr, [&] { g_lua.pushinteger(L, 2); });
+  bind_lua_field(L, table, "version", nullptr, [&] { g_lua.pushinteger(L, 3); });
   set_lua_api_function(L, table, "is_enabled", lua_fkl_api_is_enabled);
   set_lua_api_function(L, table, "set_enabled", lua_fkl_api_set_enabled);
-  set_lua_api_function(L, table, "scan_scripts", lua_fkl_api_scan_scripts);
-  set_lua_api_function(L, table, "set_scan_scripts", lua_fkl_api_set_scan_scripts);
   set_lua_api_function(L, table, "auto_unload", lua_fkl_api_auto_unload);
   set_lua_api_function(L, table, "set_auto_unload", lua_fkl_api_set_auto_unload);
   set_lua_api_function(L, table, "block_urls", lua_fkl_api_block_urls);
@@ -1403,18 +1392,7 @@ void push_lua_input_error(lua_State* L)
   if (g_lua.pushstring) g_lua.pushstring(L, "FuckKeylogger could not read the full Lua input.");
 }
 
-void record_inspection(lua_State* L, std::string_view label, const fuckkeylogger::inspection_result& result)
-{
-  if (!result.flagged) return;
-  std::string context(label);
-  if (context.empty() || context.front() == '<' || context.front() == '=') context = lua_context_label(L);
-  fuckkeylogger::core::log_warn("Script '%.*s' was flagged: %s",
-      static_cast<int>(context.size()), context.data(), result.reason.c_str());
-  fuckkeylogger::core::request_script_unload(context);
-  for (const auto& url : result.urls) fuckkeylogger::core::record_detected_url(url, context, false);
-}
-
-bool should_install_lua_state_guards(std::string_view label, const fuckkeylogger::inspection_result& result)
+bool should_install_lua_state_guards(std::string_view label, const fuckkeylogger::script_inspection& result)
 {
   return fuckkeylogger::core::is_enabled()
       && !fuckkeylogger::core::is_lib_path(label)
@@ -1422,7 +1400,7 @@ bool should_install_lua_state_guards(std::string_view label, const fuckkeylogger
 }
 
 void finish_lua_load(lua_State* L, std::string_view label, int status,
-    const fuckkeylogger::inspection_result& result)
+    const fuckkeylogger::script_inspection& result)
 {
   if (status != LUA_OK || !should_install_lua_state_guards(label, result)) return;
   try {
@@ -1440,7 +1418,7 @@ int load_reader_chunk(lua_State* L, lua_Reader reader, void* data, const char* c
   lua_load_guard guard;
   const std::string_view label = chunkname ? std::string_view(chunkname) : std::string_view("<buffer>");
   std::string raw;
-  fuckkeylogger::inspection_result result;
+  fuckkeylogger::script_inspection result;
   try {
     if (!fuckkeylogger::detail::drain_lua_reader(L, reader, data, raw)) {
       push_lua_input_error(L);
@@ -1448,7 +1426,6 @@ int load_reader_chunk(lua_State* L, lua_Reader reader, void* data, const char* c
     }
     if (fuckkeylogger::core::is_enabled() && !fuckkeylogger::core::is_lib_path(label)) {
       result = fuckkeylogger::core::inspect_buffer(raw.data(), raw.size(), label);
-      record_inspection(L, label, result);
     }
   } catch (...) {
     push_lua_input_error(L);
@@ -1467,11 +1444,10 @@ int load_buffer_chunk(lua_State* L, const char* buff, size_t size, const char* c
   if (g_lua_load_depth != 0) return invoke(buff, size);
   lua_load_guard guard;
   const std::string_view label = chunkname ? std::string_view(chunkname) : std::string_view("<buffer>");
-  fuckkeylogger::inspection_result result;
+  fuckkeylogger::script_inspection result;
   try {
     if (buff && fuckkeylogger::core::is_enabled() && !fuckkeylogger::core::is_lib_path(label)) {
       result = fuckkeylogger::core::inspect_buffer(buff, size, label);
-      record_inspection(L, label, result);
     }
   } catch (...) {
     push_lua_input_error(L);
@@ -1519,14 +1495,13 @@ int load_file_chunk(lua_State* L, const char* filename, InspectFile&& inspect_fi
 {
   if (g_lua_load_depth != 0 || !filename) return invoke();
   lua_load_guard guard;
-  fuckkeylogger::inspection_result result;
+  fuckkeylogger::script_inspection result;
   try {
     if (fuckkeylogger::core::is_enabled() && !fuckkeylogger::core::is_lib_path(filename)) {
       result = inspect_file();
-      record_inspection(L, filename, result);
     }
   } catch (...) {
-    fuckkeylogger::core::log_warn("Could not inspect Lua file '%s'. It will load without being scanned.", filename);
+    fuckkeylogger::core::log_warn("Could not check whether Lua file '%s' is trusted; loading it anyway.", filename);
   }
   const int status = invoke();
   finish_lua_load(L, filename, status, result);
@@ -2437,14 +2412,6 @@ void watcher_loop()
     } catch (...) {
       fuckkeylogger::core::log_warn("The first attempt to install hooks failed unexpectedly. Retrying.");
     }
-    try {
-      fuckkeylogger::core::scan_disk_scripts();
-    } catch (const std::exception& error) {
-      fuckkeylogger::core::log_warn("The startup script scan stopped early: %s", error.what());
-    } catch (...) {
-      fuckkeylogger::core::log_warn("The startup script scan stopped after an unexpected error.");
-    }
-
     const auto started = std::chrono::steady_clock::now();
     auto next_lua_scan = started + std::chrono::milliseconds(100);
     auto next_native_scan = started + std::chrono::seconds(5);

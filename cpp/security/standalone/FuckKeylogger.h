@@ -14,16 +14,12 @@ struct detected_url {
   std::string layer;
 };
 
-struct inspection_result {
-  bool flagged { false };
-  std::string reason;
+struct script_inspection {
   std::string sha256_hex;
-  std::vector<detected_url> urls;
 };
 
 struct config {
   bool enabled { true };
-  bool scan_scripts { true };
   bool auto_unload { true };
   bool block_urls { true };
   bool monitor_native_network { true };
@@ -41,7 +37,6 @@ void samp_add_chat_message(std::string_view text, std::uint32_t color);
 void init();
 void reload_config();
 void set_enabled(bool enabled);
-void set_scan_scripts(bool enabled);
 void set_auto_unload(bool enabled);
 void set_block_urls(bool enabled);
 void set_monitor_native_network(bool enabled);
@@ -54,7 +49,6 @@ void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
 
 bool is_enabled();
-bool scan_scripts();
 bool auto_unload();
 bool block_urls();
 bool monitor_native_network();
@@ -69,22 +63,19 @@ std::string compute_sha256_bytes(const void* data, std::size_t len);
 std::string compute_sha256_file(const std::filesystem::path& path);
 bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, std::string_view sha256_hex);
-bool is_path_trusted(const std::filesystem::path& path, std::string_view sha256_hex);
 std::vector<detected_url> extract_urls(std::string_view text, std::string_view layer);
 bool is_http_request_line_candidate(std::string_view data) noexcept;
 std::vector<detected_url> analyze_http_payload(std::string_view payload, std::string_view fallback_host,
     bool is_tls, std::string_view layer);
 bool should_block_url(const detected_url& url);
 
-inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
-inspection_result inspect_file(const std::filesystem::path& path);
-void scan_disk_scripts();
+script_inspection inspect_buffer(const char* data, std::size_t len, std::string_view label);
+script_inspection inspect_file(const std::filesystem::path& path);
 
 void record_detected_url(const detected_url& url, std::string_view context, bool blocked);
 void record_request_details(std::string_view json);
 std::uint64_t blocked_count();
 std::uint64_t scanned_scripts_count();
-std::uint64_t flagged_scripts_count();
 std::uint64_t detected_urls_count();
 std::string last_detected_url();
 

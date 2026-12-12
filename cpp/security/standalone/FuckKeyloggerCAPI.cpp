@@ -30,7 +30,7 @@ int api_block_urls()
 }
 uint64_t api_get_blocked_count() { return fuckkeylogger::core::blocked_count(); }
 uint64_t api_get_scanned_scripts_count() { return fuckkeylogger::core::scanned_scripts_count(); }
-uint64_t api_get_flagged_scripts_count() { return fuckkeylogger::core::flagged_scripts_count(); }
+uint64_t api_get_flagged_scripts_count() { return 0; }
 uint64_t api_get_detected_urls_count() { return fuckkeylogger::core::detected_urls_count(); }
 
 void api_reload_config()
@@ -45,15 +45,9 @@ void api_reload_config()
 int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, size_t reason_cap)
 {
   try {
-    const auto result = fuckkeylogger::core::inspect_buffer(source, len, "<api>");
-    if (reason_out && reason_cap > 0) {
-      if (result.reason.empty()) reason_out[0] = '\0';
-      else {
-        std::strncpy(reason_out, result.reason.c_str(), reason_cap - 1);
-        reason_out[reason_cap - 1] = '\0';
-      }
-    }
-    return result.flagged ? 1 : 0;
+    (void)fuckkeylogger::core::inspect_buffer(source, len, "<api>");
+    if (reason_out && reason_cap > 0) reason_out[0] = '\0';
+    return 0;
   } catch (...) {
     if (reason_out && reason_cap > 0) reason_out[0] = '\0';
     return -1;

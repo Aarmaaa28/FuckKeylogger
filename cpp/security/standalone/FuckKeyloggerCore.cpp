@@ -47,8 +47,6 @@
 
 namespace {
 
-constexpr std::size_t kMaxStaticScanBytes = 1024 * 1024;
-
 std::mutex g_state_mutex;
 std::mutex g_config_io_mutex;
 std::mutex g_init_mutex;
@@ -60,7 +58,6 @@ std::atomic<bool> g_runtime_native_network { true };
 fuckkeylogger::config g_config {};
 std::atomic<std::uint64_t> g_blocked_count { 0 };
 std::atomic<std::uint64_t> g_scanned_count { 0 };
-std::atomic<std::uint64_t> g_flagged_count { 0 };
 std::atomic<std::uint64_t> g_detected_urls_count { 0 };
 
 std::string g_aml_data_path, g_aml_data_root_path, g_aml_config_path;
@@ -96,39 +93,6 @@ std::string samp_chat_color_tag(std::uint32_t color)
     tag[i + 1] = hex[(color >> shift) & 0xF];
   }
   return tag;
-}
-
-std::string filesystem_object_identity(const std::filesystem::path& path)
-{
-#ifdef _WIN32
-  const HANDLE file = CreateFileW(path.c_str(), 0,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (file != INVALID_HANDLE_VALUE) {
-    BY_HANDLE_FILE_INFORMATION info {};
-    const BOOL ok = GetFileInformationByHandle(file, &info);
-    CloseHandle(file);
-    if (ok) {
-      const unsigned long long index = (static_cast<unsigned long long>(info.nFileIndexHigh) << 32)
-          | static_cast<unsigned long long>(info.nFileIndexLow);
-      return "winid:" + std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(index);
-    }
-  }
-  std::error_code ec;
-  const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
-  return "path:" + fuckkeylogger::detail::to_lower_ascii(
-      fuckkeylogger::detail::path_to_utf8(ec ? path.lexically_normal() : canonical));
-#else
-  struct stat info {};
-  if (::stat(path.c_str(), &info) == 0 && info.st_ino != 0) {
-    return "inode:" + std::to_string(static_cast<unsigned long long>(info.st_dev)) + ":"
-        + std::to_string(static_cast<unsigned long long>(info.st_ino));
-  }
-
-  std::error_code ec;
-  const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
-  return "path:" + (ec ? path.lexically_normal() : canonical).generic_string();
-#endif
 }
 
 std::string script_name_from_context(std::string_view context)
@@ -222,7 +186,6 @@ bool save_config_file(const std::filesystem::path& path, const fuckkeylogger::co
   rapidjson::Document doc(rapidjson::kObjectType);
   auto& alloc = doc.GetAllocator();
   doc.AddMember("enabled", cfg.enabled, alloc);
-  doc.AddMember("scan_scripts", cfg.scan_scripts, alloc);
   doc.AddMember("auto_unload", cfg.auto_unload, alloc);
   doc.AddMember("block_urls", cfg.block_urls, alloc);
   doc.AddMember("monitor_native_network", cfg.monitor_native_network, alloc);
@@ -377,7 +340,6 @@ void apply_config_document(const rapidjson::Document& doc, fuckkeylogger::config
   };
 
   read_bool("enabled", nullptr, cfg.enabled);
-  read_bool("scan_scripts", "scan_suspicious_scripts", cfg.scan_scripts);
   read_bool("auto_unload", "automatically_unload_detected_scripts", cfg.auto_unload);
   read_bool("block_urls", "block_detected_urls", cfg.block_urls);
   read_bool("monitor_native_network", "hook_native_net", cfg.monitor_native_network);
@@ -762,7 +724,6 @@ void fuckkeylogger::core::reload_config()
 }
 
 bool fuckkeylogger::core::is_enabled() { return g_runtime_enabled.load(std::memory_order_acquire); }
-bool fuckkeylogger::core::scan_scripts() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.scan_scripts; }
 bool fuckkeylogger::core::auto_unload() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.auto_unload; }
 bool fuckkeylogger::core::block_urls() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.block_urls; }
 bool fuckkeylogger::core::monitor_native_network() { return g_runtime_native_network.load(std::memory_order_acquire); }
@@ -785,17 +746,7 @@ void fuckkeylogger::core::set_enabled(bool enabled)
   if (!update_config_and_save([&](config& cfg) { cfg.enabled = enabled; }, !enabled)) return;
   log_info(enabled ? "Monitoring enabled." : "Monitoring disabled.");
   samp_add_chat_message(enabled ? "Monitoring is on."
-      : "Monitoring is paused. Alerts and automatic unloads are off.",
-      enabled ? kSampChatSuccessColor : kSampChatWarningColor);
-}
-
-void fuckkeylogger::core::set_scan_scripts(bool enabled)
-{
-  init();
-  if (!update_config_and_save([&](config& cfg) { cfg.scan_scripts = enabled; })) return;
-  log_info(enabled ? "Startup script scanning enabled." : "Startup script scanning disabled.");
-  samp_add_chat_message(enabled ? "Scripts will be scanned at startup."
-      : "Scripts will not be scanned at startup.",
+      : "Monitoring is paused. Alerts and automatic unloading are off.",
       enabled ? kSampChatSuccessColor : kSampChatWarningColor);
 }
 
@@ -804,8 +755,8 @@ void fuckkeylogger::core::set_auto_unload(bool enabled)
   init();
   if (!update_config_and_save([&](config& cfg) { cfg.auto_unload = enabled; }, !enabled)) return;
   log_info(enabled ? "Automatic script unloading enabled." : "Automatic script unloading disabled.");
-  samp_add_chat_message(enabled ? "Flagged scripts will be unloaded automatically."
-      : "Automatic unloading is off. Flagged scripts will stay loaded.",
+  samp_add_chat_message(enabled ? "Scripts that send detected URLs will be unloaded."
+      : "Scripts that send URLs will stay loaded.",
       enabled ? kSampChatSuccessColor : kSampChatWarningColor);
 }
 
@@ -814,8 +765,8 @@ void fuckkeylogger::core::set_block_urls(bool enabled)
   init();
   if (!update_config_and_save([&](config& cfg) { cfg.block_urls = enabled; })) return;
   log_info(enabled ? "URL blocking enabled." : "URL blocking disabled.");
-  samp_add_chat_message(enabled ? "Flagged requests will be blocked."
-      : "URL blocking is off. Flagged requests will be allowed.",
+  samp_add_chat_message(enabled ? "Requests to untrusted URLs will be blocked."
+      : "Requests to untrusted URLs will be allowed.",
       enabled ? kSampChatSuccessColor : kSampChatWarningColor);
 }
 
@@ -1044,11 +995,6 @@ bool fuckkeylogger::core::is_chunk_trusted(std::string_view chunk_name, std::str
   return false;
 }
 
-bool fuckkeylogger::core::is_path_trusted(const std::filesystem::path& path, std::string_view sha256_hex)
-{
-  return is_chunk_trusted(fuckkeylogger::detail::path_to_utf8(path), sha256_hex);
-}
-
 bool fuckkeylogger::core::should_block_url(const detected_url& url)
 {
   if (fuckkeylogger::detail::is_url_trusted(url.url)) return false;
@@ -1058,119 +1004,39 @@ bool fuckkeylogger::core::should_block_url(const detected_url& url)
 
 namespace {
 
-fuckkeylogger::inspection_result inspect_source(const char* data, std::size_t len,
-    std::string_view label, std::string_view known_sha256)
+fuckkeylogger::script_inspection inspect_source(const char* data, std::size_t len,
+    std::string_view label)
 {
-  fuckkeylogger::inspection_result result;
+  fuckkeylogger::script_inspection result;
   if (!data || len == 0 || fuckkeylogger::core::is_lib_path(label)) return result;
 
   g_scanned_count.fetch_add(1, std::memory_order_relaxed);
-  const bool needs_hash = !known_sha256.empty() || has_hash_trust_entry();
-  if (needs_hash) {
-    result.sha256_hex = known_sha256.empty()
-        ? fuckkeylogger::core::compute_sha256_bytes(data, len) : std::string(known_sha256);
+  if (has_hash_trust_entry()) {
+    result.sha256_hex = fuckkeylogger::core::compute_sha256_bytes(data, len);
   }
-  if (fuckkeylogger::core::is_chunk_trusted(label, result.sha256_hex)) return result;
-
-  const std::string_view source(data, len);
-  result.urls = fuckkeylogger::core::extract_urls(source, "script");
-  if (!result.urls.empty()) {
-    result.flagged = true;
-    result.reason = "Contains an HTTP or HTTPS URL.";
-  }
-  if (result.flagged) g_flagged_count.fetch_add(1, std::memory_order_relaxed);
   return result;
 }
 
 }
 
-fuckkeylogger::inspection_result fuckkeylogger::core::inspect_buffer(
+fuckkeylogger::script_inspection fuckkeylogger::core::inspect_buffer(
     const char* data, std::size_t len, std::string_view label)
 {
-  return inspect_source(data, len, label, {});
+  return inspect_source(data, len, label);
 }
 
-fuckkeylogger::inspection_result fuckkeylogger::core::inspect_file(const std::filesystem::path& path)
+fuckkeylogger::script_inspection fuckkeylogger::core::inspect_file(const std::filesystem::path& path)
 {
+  fuckkeylogger::script_inspection result;
   const std::string path_utf8 = fuckkeylogger::detail::path_to_utf8(path);
-  if (is_lib_path(path_utf8)) return {};
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) return {};
-  std::ifstream file(path, std::ios::binary);
-  if (!file) return {};
-
-  const std::uintmax_t size = std::filesystem::file_size(path, ec);
-  if (ec) return {};
-
-  std::string full_hash;
-  if (size > kMaxStaticScanBytes && has_hash_trust_entry()) {
-    full_hash = compute_sha256_file(path);
-    if (full_hash.empty() || is_path_trusted(path, full_hash)) return {};
-  }
-
-  std::string content;
-  if (size > 0) {
-    content.resize(static_cast<std::size_t>(std::min<std::uintmax_t>(size, kMaxStaticScanBytes)));
-    file.read(content.data(), static_cast<std::streamsize>(content.size()));
-    const std::streamsize bytes_read = file.gcount();
-    if (bytes_read < 0 || (!file && !file.eof())) return {};
-    content.resize(static_cast<std::size_t>(bytes_read));
-  }
-  return inspect_source(content.data(), content.size(), path_utf8, full_hash);
-}
-
-void fuckkeylogger::core::scan_disk_scripts()
-{
-  if (!is_enabled() || !scan_scripts()) return;
+  if (is_lib_path(path_utf8)) return result;
 
   std::error_code ec;
-  std::size_t total = 0;
-  std::size_t flagged = 0;
-  // Storage aliases can expose the same directory under multiple paths.
-  std::unordered_set<std::string> scanned_directories;
-  std::unordered_set<std::string> scanned_files;
-  for (const auto& root : g_storage_roots) {
-    for (const char* sub : { "monetloader", "moonloader" }) {
-      const std::filesystem::path directory = root / sub;
-      if (!std::filesystem::exists(directory, ec) || !std::filesystem::is_directory(directory, ec)) continue;
-      if (!scanned_directories.insert(filesystem_object_identity(directory)).second) continue;
-      for (std::filesystem::recursive_directory_iterator it(directory,
-               std::filesystem::directory_options::skip_permission_denied, ec), end;
-           it != end; it.increment(ec)) {
-        if (ec) { ec.clear(); continue; }
-        const auto path = it->path();
-        if (it->is_directory(ec)
-            && fuckkeylogger::detail::to_lower_ascii(fuckkeylogger::detail::path_to_utf8(path.filename())) == "lib") {
-          it.disable_recursion_pending();
-          continue;
-        }
-        if (!it->is_regular_file(ec)) continue;
-        const std::string ext = fuckkeylogger::detail::to_lower_ascii(
-            fuckkeylogger::detail::path_to_utf8(path.extension()));
-        const std::string path_utf8 = fuckkeylogger::detail::path_to_utf8(path);
-        if ((ext != ".lua" && ext != ".luac") || is_lib_path(path_utf8)) continue;
-        if (!scanned_files.insert(filesystem_object_identity(path)).second) continue;
+  if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) return result;
+  g_scanned_count.fetch_add(1, std::memory_order_relaxed);
 
-        ++total;
-        const auto result = inspect_file(path);
-        if (!result.flagged) continue;
-        ++flagged;
-        log_warn("Flagged script '%s': %s", path_utf8.c_str(), result.reason.c_str());
-        request_script_unload(path_utf8);
-        for (const auto& url : result.urls) record_detected_url(url, path_utf8, false);
-      }
-    }
-  }
-  if (total == 0) {
-    log_info("Startup scan finished: no Lua scripts found.");
-    samp_add_chat_message("Startup scan finished: no Lua scripts found.", kSampChatSuccessColor);
-  } else {
-    log_info("Startup scan finished. Scripts checked: %zu; flagged: %zu.", total, flagged);
-    const std::string summary = flagged == 0
-        ? "Startup scan finished. Scripts checked: " + std::to_string(total) + "; none flagged."
-        : "Startup scan finished. Scripts checked: " + std::to_string(total) + "; flagged: " + std::to_string(flagged) + ".";
-    samp_add_chat_message(summary, flagged == 0 ? kSampChatSuccessColor : kSampChatWarningColor);
-  }
+  if (has_hash_trust_entry()) result.sha256_hex = compute_sha256_file(path);
+  return result;
 }
 
 namespace {
@@ -1342,9 +1208,9 @@ void fuckkeylogger::core::record_detected_url(const detected_url& url, std::stri
     }
   } else {
     if (named_origin) {
-      log_info("Detected URL in %s from '%s': %s", layer.c_str(), script_name.c_str(), url.url.c_str());
+      log_info("Found a URL in %s from '%s': %s", layer.c_str(), script_name.c_str(), url.url.c_str());
     } else {
-      log_info("Detected URL in %s: %s", layer.c_str(), url.url.c_str());
+      log_info("Found a URL in %s: %s", layer.c_str(), url.url.c_str());
     }
   }
 
@@ -1354,6 +1220,5 @@ void fuckkeylogger::core::record_detected_url(const detected_url& url, std::stri
 
 std::uint64_t fuckkeylogger::core::blocked_count() { return g_blocked_count.load(std::memory_order_relaxed); }
 std::uint64_t fuckkeylogger::core::scanned_scripts_count() { return g_scanned_count.load(std::memory_order_relaxed); }
-std::uint64_t fuckkeylogger::core::flagged_scripts_count() { return g_flagged_count.load(std::memory_order_relaxed); }
 std::uint64_t fuckkeylogger::core::detected_urls_count() { return g_detected_urls_count.load(std::memory_order_relaxed); }
 std::string fuckkeylogger::core::last_detected_url() { std::lock_guard<std::mutex> l(g_state_mutex); return g_last_detected_url; }

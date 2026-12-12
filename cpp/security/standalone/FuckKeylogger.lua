@@ -2,7 +2,7 @@ script_name('FuckKeylogger')
 script_author('Aarmaaa28')
 script_version('1.0.0')
 script_version_number(1)
-script_description('Monitor outgoing URLs, optionally block requests, and unload flagged scripts.')
+script_description('Watch outgoing URLs, block untrusted requests, and unload scripts that send them.')
 
 local ffi_ok, ffi = pcall(require, 'ffi')
 
@@ -11,7 +11,6 @@ local api, imgui, ui
 
 local function refresh()
   ui.enabled[0] = api.is_enabled()
-  ui.scan_scripts[0] = api.scan_scripts()
   ui.auto_unload[0] = api.auto_unload()
   ui.block_urls[0] = api.block_urls()
   ui.monitor_native_network[0] = api.monitor_native_network()
@@ -26,7 +25,6 @@ if ffi_ok and type(ffi) == 'table' and imgui_ok and type(imgui_module) == 'table
     ui = {
       open = imgui.new.bool(false),
       enabled = imgui.new.bool(true),
-      scan_scripts = imgui.new.bool(true),
       auto_unload = imgui.new.bool(true),
       block_urls = imgui.new.bool(true),
       monitor_native_network = imgui.new.bool(true),
@@ -44,13 +42,10 @@ if ffi_ok and type(ffi) == 'table' and imgui_ok and type(imgui_module) == 'table
         api.set_enabled(ui.enabled[0])
         ui.enabled[0] = api.is_enabled()
       end
-      if imgui.Checkbox('Scan scripts at startup', ui.scan_scripts) then
-        api.set_scan_scripts(ui.scan_scripts[0])
-      end
-      if imgui.Checkbox('Unload flagged scripts automatically', ui.auto_unload) then
+      if imgui.Checkbox('Unload scripts that send detected URLs', ui.auto_unload) then
         api.set_auto_unload(ui.auto_unload[0])
       end
-      if imgui.Checkbox('Block flagged URLs', ui.block_urls) then
+      if imgui.Checkbox('Block untrusted requests', ui.block_urls) then
         api.set_block_urls(ui.block_urls[0])
       end
       if imgui.Checkbox('Monitor native network calls', ui.monitor_native_network) then
@@ -58,11 +53,11 @@ if ffi_ok and type(ffi) == 'table' and imgui_ok and type(imgui_module) == 'table
       end
 
       imgui.Text('Trusted scripts')
-      imgui.TextWrapped('One filename, path, SHA-256 hash, or sha256:<hash> per line.')
+      imgui.TextWrapped('Add one filename or path per line. For hashes, use SHA-256 or sha256:<hash>.')
       imgui.InputTextMultiline('##trusted_scripts', ui.scripts, ffi.sizeof(ui.scripts), imgui.ImVec2(0, 90))
 
       imgui.Text('Trusted domains')
-      imgui.TextWrapped('One domain per line. Subdomains are included; invalid entries are ignored.')
+      imgui.TextWrapped('Add one domain per line. Its subdomains will be trusted too.')
       imgui.InputTextMultiline('##trusted_domains', ui.domains, ffi.sizeof(ui.domains), imgui.ImVec2(0, 90))
 
       if imgui.Button('Save trust lists') then
@@ -74,7 +69,7 @@ if ffi_ok and type(ffi) == 'table' and imgui_ok and type(imgui_module) == 'table
         refresh()
       end
 
-      imgui.TextWrapped('Settings are saved automatically. Trust lists are saved when you click Save trust lists.')
+      imgui.TextWrapped('Settings save automatically. Click Save trust lists to save changes to either list.')
       imgui.End()
     end)
   end)
@@ -106,7 +101,7 @@ function main()
       end)
     end
   else
-    pcall(sampAddChatMessage, chat_prefix .. 'The settings window is unavailable. Current settings are still applied.', 0xF1C40F)
+    pcall(sampAddChatMessage, chat_prefix .. 'The settings window is unavailable, but your settings are still in effect.', 0xF1C40F)
   end
 
   -- The native dispatcher needs this trusted state to yield on the main thread.

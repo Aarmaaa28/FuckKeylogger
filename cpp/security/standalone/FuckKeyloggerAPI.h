@@ -19,11 +19,12 @@ typedef struct FuckKeyloggerAPI {
 
   uint64_t (*get_blocked_count)(void);
   uint64_t (*get_scanned_scripts_count)(void);
+  // Kept for compatibility. This always returns 0 because source URLs are no longer flagged.
   uint64_t (*get_flagged_scripts_count)(void);
   uint64_t (*get_detected_urls_count)(void);
 
   void (*reload_config)(void);
-  // Returns 1 when flagged, 0 when clean, and -1 on failure.
+  // Kept for compatibility. Valid buffers return 0; source URLs are no longer flagged.
   int (*inspect_lua_buffer)(const char* source, size_t len, char* reason_out, size_t reason_cap);
   // Returns 1 for a value, 0 when empty, or -1 on failure or insufficient space.
   // An unload request remains queued if the path buffer is too small.
